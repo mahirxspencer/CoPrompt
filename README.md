@@ -1,0 +1,108 @@
+# CoPrompt
+
+A local-first, real-time multiplayer workbench for prompts and LLM answers. Everyone in a room edits one shared prompt together, sees each other's cursors, and watches model output stream in — with human-only whisper threads that never reach the model.
+
+Everything runs on your machine: one Next.js app and one WebSocket server backed by JSON files on disk. The only external service is whichever model provider you bring a key for.
+
+## Requirements
+
+- Node.js 18+ (uses global `fetch`)
+- npm
+
+## Quick start
+
+```bash
+npm install
+npm run dev
+```
+
+- UI: http://localhost:3000
+- Real-time server: http://localhost:3001 (`GET /health` for a status check)
+
+Open the printed URL, name yourself, and create a room. Share `/room/<id>` with a teammate on the same network — the browser builds the WebSocket URL from the current hostname on port 3001, so LAN access works as long as that port is reachable.
+
+## API keys
+
+Two ways to supply a key, both optional:
+
+1. **In the app** — Settings → API Key. Stored in this browser's `localStorage` only (`coprompt_api_key`), with the provider choice under `coprompt_provider`.
+2. **Server-side fallback** — create `.env.local` next to `package.json`:
+
+```bash
+# either provider
+OPENROUTER_API_KEY=sk-or-...
+# or
+GOOGLE_AI_API_KEY=AIza...
+# GEMINI_API_KEY is accepted as an alias
+```
+
+Set `GOOGLE_AI_API_KEY` only if you want Google for everyone who joins; a browser-stored key always wins for that browser.
+
+### Providers
+
+| Provider | Key format | Notes |
+| --- | --- | --- |
+| OpenRouter | `sk-or-…` | Any catalog model, e.g. `anthropic/claude-3.5-sonnet` |
+| Google AI Studio | `AIza…` or `AQ.…` | Calls the OpenAI-compatible endpoint; `google/` is stripped from model IDs |
+
+The Settings modal has an Auto-detect / OpenRouter / Google AI Studio selector. Model IDs are stored in OpenRouter form (`google/gemini-3.1-flash-lite`), so a room created with one provider keeps working if you switch to the other.
+
+### Demo mode
+
+With no key, prompts stream a canned demo response so the multiplayer and UI flows still work. Demo runs are tracked separately in the usage gauge as **not billed** and never count toward cost.
+
+Set `COPROMPT_DEMO_STREAM=false` to disable the demo stream and return an error instead.
+
+## Features
+
+- **Shared prompt editor** — TipTap + Yjs CRDT, live cursors and presence, persisted across restarts.
+- **One generation at a time per room** — a room-wide lock shows who is generating and for which model; Clear aborts an in-flight stream.
+- **Branching** — every assistant response continues from its prompt node; switch branches, and the LLM context follows the active branch only.
+- **Compare mode** — send one prompt to two models, stream both side by side, then keep the winner.
+- **Whispers and margin threads** — human-only notes attached to a message. `assembleLlmContext` filters them out server-side, so they never enter a prompt, even by accident.
+- **Cost and token accounting** — per-message usage, live spend vs demo, per-model pricing table, interrupted-response detection with a one-click retry (retries regenerate the same node in place).
+- **Export** — Markdown (active branch, whispers, comments, usage) or full JSON.
+
+## Scripts
+
+| Command | What it does |
+| --- | --- |
+| `npm run dev` | Server + Next.js together (recommended) |
+| `npm run server` | Real-time server only |
+| `npm run build` / `npm start` | Production Next.js build and serve (run the server too) |
+| `npm test` | Self-contained verification suite (see below) |
+| `npm run clean` | Delete test rooms (`test-*`, `tmp-*`) from `data/` |
+| `npm run clean:all` | Delete every room and Yjs doc |
+
+`npm test` starts its own server on a random port, runs 10 sections (multiplayer/Yjs, whisper isolation, margin threads, branching/compare, demo streaming and pricing, Yjs persistence, interrupted-stream recovery, model selectors and clear-during-generation, prompt seeding and export), and deletes the room files it created.
+
+## Data layout
+
+```
+data/rooms/<roomId>.json          messages, branch config, margin comments
+data/ydocs/coprompt-room-<roomId>.bin   Yjs state: system instructions + shared prompt
+```
+
+Rooms are created on first join; there is no database. Back up or delete the folder to reset.
+
+## Project map
+
+| Path | Contents |
+| --- | --- |
+| `server/index.ts` | HTTP + WebSocket server, `/ws` and `/yjs` handlers, message routing |
+| `server/roomManager.ts` | In-memory rooms, branch tree, generation lock, message mutation |
+| `server/llmStreamer.ts` | Provider routing, streaming, usage, retry, demo stream |
+| `server/persistence.ts` | Room JSON load/save, legacy model aliases |
+| `server/yjsPersistence.ts` | Debounced Yjs doc persistence to `data/ydocs` |
+| `src/lib/branchUtils.ts` | Branch paths, visible messages, LLM context assembly |
+| `src/lib/pricing.ts` | Model prices, per-message cost, live/demo totals |
+| `src/lib/constants.ts` | Preset models, defaults, model alias remapping |
+| `src/components/` | Workspace, sidebar, message list, composer, margin comments |
+| `src/hooks/` | Room WebSocket state and Yjs doc/provider setup |
+
+## Limits
+
+- Local only: no accounts or permissions. Anyone with a room URL can join, so treat the ID as the secret.
+- In-memory room state plus one process — no horizontal scaling, and no multi-node sync.
+- One generation lock per room; the lock is cleared when the stream ends, fails, or is aborted.
+- Google's flash models occasionally return `503 high demand`; the streamer retries once automatically, and the Retry button is there if it fails twice.

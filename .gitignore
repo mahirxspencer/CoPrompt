@@ -1,0 +1,22 @@
+# Dependencies
+node_modules/
+
+# Next.js build output
+.next/
+out/
+build/
+dist/
+
+# Local room state and Yjs snapshots (created at runtime)
+data/
+
+# Secrets / local environment
+.env
+.env.local
+.env*.local
+
+# Logs and caches
+*.log
+tsconfig.tsbuildinfo
+.DS_Store
+Thumbs.db
