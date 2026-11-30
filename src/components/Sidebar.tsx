@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useRef, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
   Sliders,
   Bot,
@@ -14,9 +14,11 @@ import {
   Plus,
   Coins
 } from 'lucide-react';
-import { RoomConfig, Participant, MessageNode } from '@/types/room';
+import { RoomConfig, Participant, MessageNode, ApiProviderChoice, LlmProvider } from '@/types/room';
 import { PRESET_MODELS, DEFAULT_SYSTEM_PROMPT, getModelSelectOptions } from '@/lib/constants';
 import { PROMPT_PRESETS, SYSTEM_PRESETS, PromptPreset } from '@/lib/presets';
+import { isModelCompatibleWithProvider, providerLabel, resolveKeyProvider } from '@/lib/providers';
+import { useModelCatalogCheck, CatalogStatus } from '@/hooks/useModelCatalogCheck';
 import { TipTapEditor, TipTapEditorHandle } from './TipTapEditor';
 import { UsageGauge } from './UsageGauge';
 import * as Y from 'yjs';
@@ -32,6 +34,48 @@ interface SidebarProps {
   onInsertPrompt: (text: string) => void;
   messages: MessageNode[];
   hasApiKey?: boolean;
+  apiKey?: string;
+  apiProvider?: ApiProviderChoice;
+}
+
+function ModelOptionList({ current, provider }: { current: string; provider: LlmProvider | null }) {
+  return (
+    <>
+      {getModelSelectOptions(current).map((m) => {
+        const compatible = !provider || isModelCompatibleWithProvider(m.id, provider);
+        const label = m.provider === 'Custom' ? m.name : `${m.name} (${m.provider})`;
+        return (
+          <option key={m.id} value={m.id} disabled={!compatible}>
+            {label}
+            {compatible ? '' : ' — needs OpenRouter'}
+          </option>
+        );
+      })}
+    </>
+  );
+}
+
+function CatalogHint({ status, provider }: { status: CatalogStatus; provider: LlmProvider | null }) {
+  if (!provider || status === 'idle' || status === 'found') return null;
+  if (status === 'checking') {
+    return (
+      <p className="text-[11px] leading-tight text-gray-500">
+        Checking the {providerLabel(provider)} catalog…
+      </p>
+    );
+  }
+  if (status === 'missing') {
+    return (
+      <p className="text-[11px] leading-tight text-amber-400/90">
+        Not in the {providerLabel(provider)} catalog — double-check this ID.
+      </p>
+    );
+  }
+  return (
+    <p className="text-[11px] leading-tight text-gray-500">
+      Couldn&apos;t verify this ID against the catalog.
+    </p>
+  );
 }
 
 export function Sidebar({
@@ -44,6 +88,8 @@ export function Sidebar({
   onInsertPrompt,
   messages,
   hasApiKey = false,
+  apiKey = '',
+  apiProvider = 'auto',
 }: SidebarProps) {
   const [collapsed, setCollapsed] = useState(false);
   const [customModelA, setCustomModelA] = useState('');
@@ -52,6 +98,12 @@ export function Sidebar({
   const [showCustomB, setShowCustomB] = useState(false);
   const [presetGroup, setPresetGroup] = useState<'prompt' | 'system'>('prompt');
   const systemEditorRef = useRef<TipTapEditorHandle>(null);
+
+  const keyProvider = useMemo(() => resolveKeyProvider(apiKey, apiProvider), [apiKey, apiProvider]);
+  const modelAIsPreset = PRESET_MODELS.some((m) => m.id === config.modelA);
+  const modelBIsPreset = PRESET_MODELS.some((m) => m.id === config.modelB);
+  const catalogA = useModelCatalogCheck(config.modelA, apiKey, keyProvider, !modelAIsPreset);
+  const catalogB = useModelCatalogCheck(config.modelB, apiKey, keyProvider, !modelBIsPreset);
 
   const activePresets = presetGroup === 'prompt' ? PROMPT_PRESETS : SYSTEM_PRESETS;
 
@@ -141,6 +193,7 @@ export function Sidebar({
             </div>
 
             {showCustomA ? (
+              <>
               <input
                 type="text"
                 placeholder="e.g. meta-llama/llama-3.3-70b-instruct"
@@ -151,18 +204,29 @@ export function Sidebar({
                 }}
                 className="w-full rounded-lg border border-dark-700 bg-dark-850 px-3 py-2 text-xs text-gray-200 placeholder-gray-500 focus:border-indigo-500 focus:outline-none font-mono"
               />
+              {keyProvider && !isModelCompatibleWithProvider(config.modelA, keyProvider) ? (
+                <p className="text-[11px] leading-tight text-amber-400/90">
+                  {providerLabel(keyProvider)} keys can only call Gemini models.
+                </p>
+              ) : (
+                <CatalogHint status={catalogA} provider={keyProvider} />
+              )}
+              </>
             ) : (
               <select
                 value={config.modelA}
                 onChange={(e) => onUpdateConfig({ modelA: e.target.value })}
                 className="w-full rounded-lg border border-dark-700 bg-dark-850 px-3 py-2 text-xs text-gray-200 focus:border-indigo-500 focus:outline-none"
               >
-                {getModelSelectOptions(config.modelA).map((m) => (
-                  <option key={m.id} value={m.id}>
-                    {m.provider === 'Custom' ? m.name : `${m.name} (${m.provider})`}
-                  </option>
-                ))}
+                <ModelOptionList current={config.modelA} provider={keyProvider} />
               </select>
+            )}
+
+            {keyProvider && !isModelCompatibleWithProvider(config.modelA, keyProvider) && (
+              <p className="text-[11px] leading-tight text-amber-400/90">
+                {providerLabel(keyProvider)} keys can only call Gemini models — pick a Gemini
+                preset or add an OpenRouter key.
+              </p>
             )}
 
             {!hasApiKey && (
@@ -203,6 +267,7 @@ export function Sidebar({
                 </div>
 
                 {showCustomB ? (
+                  <>
                   <input
                     type="text"
                     placeholder="e.g. anthropic/claude-sonnet-4.5"
@@ -213,18 +278,28 @@ export function Sidebar({
                     }}
                     className="w-full rounded-lg border border-dark-700 bg-dark-850 px-3 py-2 text-xs text-gray-200 placeholder-gray-500 focus:border-indigo-500 focus:outline-none font-mono"
                   />
+                  {keyProvider && !isModelCompatibleWithProvider(config.modelB, keyProvider) ? (
+                    <p className="text-[11px] leading-tight text-amber-400/90">
+                      {providerLabel(keyProvider)} keys can only call Gemini models.
+                    </p>
+                  ) : (
+                    <CatalogHint status={catalogB} provider={keyProvider} />
+                  )}
+                  </>
                 ) : (
                   <select
                     value={config.modelB}
                     onChange={(e) => onUpdateConfig({ modelB: e.target.value })}
                     className="w-full rounded-lg border border-dark-700 bg-dark-850 px-3 py-2 text-xs text-gray-200 focus:border-indigo-500 focus:outline-none"
                   >
-                    {getModelSelectOptions(config.modelB).map((m) => (
-                      <option key={m.id} value={m.id}>
-                        {m.provider === 'Custom' ? m.name : `${m.name} (${m.provider})`}
-                      </option>
-                    ))}
+                    <ModelOptionList current={config.modelB} provider={keyProvider} />
                   </select>
+                )}
+                {keyProvider && !isModelCompatibleWithProvider(config.modelB, keyProvider) && (
+                  <p className="text-[11px] leading-tight text-amber-400/90">
+                    {providerLabel(keyProvider)} keys can only call Gemini models — pick a Gemini
+                    preset or add an OpenRouter key.
+                  </p>
                 )}
                 <p className="text-[11px] text-gray-400">
                   Streams both Model A & Model B in parallel side-by-side upon Run.

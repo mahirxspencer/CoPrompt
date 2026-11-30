@@ -3,6 +3,7 @@ import { assembleLlmContext } from '../src/lib/branchUtils';
 import { estimateUsage } from '../src/lib/pricing';
 import { TokenUsage, LlmProvider, ApiProviderChoice } from '../src/types/room';
 import dotenv from 'dotenv';
+import { detectProviderFromKey } from '../src/lib/providers';
 
 dotenv.config({ path: '.env.local' });
 dotenv.config();
@@ -45,14 +46,6 @@ const PROVIDER_LABELS: Record<LlmProvider, string> = {
   google: 'Google AI Studio',
 };
 
-/**
- * Google AI Studio keys use the `AIza…` or newer `AQ.…` format; everything else is
- * treated as an OpenRouter key. Settings can override this with an explicit provider.
- */
-function detectProvider(apiKey: string): LlmProvider {
-  return apiKey.startsWith('AIza') || apiKey.startsWith('AQ.') ? 'google' : 'openrouter';
-}
-
 function resolveCredentials(
   userApiKey?: string,
   providerChoice?: ApiProviderChoice
@@ -60,7 +53,7 @@ function resolveCredentials(
   const hint = providerChoice && providerChoice !== 'auto' ? providerChoice : undefined;
 
   if (userApiKey) {
-    return { apiKey: userApiKey, provider: hint || detectProvider(userApiKey) };
+    return { apiKey: userApiKey, provider: hint || detectProviderFromKey(userApiKey) };
   }
 
   const googleKey = process.env.GOOGLE_AI_API_KEY || process.env.GEMINI_API_KEY;

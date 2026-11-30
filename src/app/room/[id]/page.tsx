@@ -163,6 +163,8 @@ export default function RoomPage() {
           onInsertPrompt={(text) => composerRef.current?.insertText(text)}
           messages={messages}
           hasApiKey={Boolean(apiKey)}
+          apiKey={apiKey}
+          apiProvider={apiProvider}
         />
 
         {/* Center Workspace & Bottom Composer */}
