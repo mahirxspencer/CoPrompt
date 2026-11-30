@@ -1,0 +1,396 @@
+'use client';
+
+import { useEffect, useState, useRef, useCallback } from 'react';
+import {
+  Participant,
+  MessageNode,
+  MarginComment,
+  RoomConfig,
+  WsServerMessage,
+  WsClientMessage,
+  ApiProviderChoice
+} from '@/types/room';
+import { DEFAULT_CONFIG } from '@/lib/constants';
+
+interface UseCoPromptRoomReturn {
+  config: RoomConfig;
+  messages: MessageNode[];
+  marginComments: MarginComment[];
+  participants: Participant[];
+  isGenerating: boolean;
+  generatingBy?: string;
+  generatingModel?: string;
+  connected: boolean;
+  viewedLeafId: string | null;
+  isFollowingShared: boolean;
+  updateConfig: (partial: Partial<RoomConfig>) => void;
+  sendMessage: (content: string, role?: 'user' | 'whisper') => void;
+  runPrompt: (
+    promptText: string,
+    apiKey?: string,
+    systemPrompt?: string,
+    provider?: ApiProviderChoice
+  ) => void;
+  stopGeneration: () => void;
+  retryMessage: (
+    messageId: string,
+    apiKey?: string,
+    systemPrompt?: string,
+    provider?: ApiProviderChoice
+  ) => void;
+  addMarginComment: (
+    messageId: string,
+    text: string,
+    quotedText?: string,
+    parentCommentId?: string | null
+  ) => void;
+  resolveMarginComment: (commentId: string, resolved?: boolean) => void;
+  setActiveLeaf: (leafId: string) => void;
+  setViewedLeaf: (leafId: string | null) => void;
+  returnToSharedBranch: () => void;
+  clearHistory: () => void;
+}
+
+export function useCoPromptRoom(roomId: string, participant: Participant | null): UseCoPromptRoomReturn {
+  const [config, setConfig] = useState<RoomConfig>({ ...DEFAULT_CONFIG });
+  const [messages, setMessages] = useState<MessageNode[]>([]);
+  const [marginComments, setMarginComments] = useState<MarginComment[]>([]);
+  const [participants, setParticipants] = useState<Participant[]>([]);
+  const [isGenerating, setIsGenerating] = useState<boolean>(false);
+  const [generatingBy, setGeneratingBy] = useState<string | undefined>();
+  const [generatingModel, setGeneratingModel] = useState<string | undefined>();
+  const [connected, setConnected] = useState<boolean>(false);
+
+  // Local branch viewing state (separate from shared room head config.activeLeafId)
+  const [viewedLeafId, setViewedLeafIdState] = useState<string | null>(null);
+  const [isFollowingShared, setIsFollowingShared] = useState<boolean>(true);
+  const isFollowingRef = useRef<boolean>(true);
+
+  useEffect(() => {
+    isFollowingRef.current = isFollowingShared;
+  }, [isFollowingShared]);
+
+  const wsRef = useRef<WebSocket | null>(null);
+  const reconnectTimeoutRef = useRef<NodeJS.Timeout | null>(null);
+
+  const sendWs = useCallback((msg: WsClientMessage) => {
+    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+      wsRef.current.send(JSON.stringify(msg));
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!roomId || !participant) return;
+
+    let isSubscribed = true;
+
+    function connect() {
+      const serverHost = typeof window !== 'undefined'
+        ? `${window.location.hostname}:3001`
+        : 'localhost:3001';
+      const wsUrl = `ws://${serverHost}/ws`;
+
+      const ws = new WebSocket(wsUrl);
+      wsRef.current = ws;
+
+      ws.onopen = () => {
+        if (!isSubscribed) return;
+        setConnected(true);
+        ws.send(
+          JSON.stringify({
+            type: 'JOIN_ROOM',
+            roomId,
+            participant,
+          })
+        );
+      };
+
+      ws.onmessage = (event) => {
+        if (!isSubscribed) return;
+        try {
+          const msg: WsServerMessage = JSON.parse(event.data);
+          handleServerMessage(msg);
+        } catch (err) {
+          console.error('[CoPrompt Client] Failed to parse message:', err);
+        }
+      };
+
+      ws.onclose = () => {
+        if (!isSubscribed) return;
+        setConnected(false);
+        reconnectTimeoutRef.current = setTimeout(connect, 2000);
+      };
+
+      ws.onerror = (err) => {
+        console.error('[CoPrompt Client] WebSocket error:', err);
+      };
+    }
+
+    function handleServerMessage(msg: WsServerMessage) {
+      switch (msg.type) {
+        case 'ROOM_STATE':
+          setConfig(msg.config);
+          setMessages(msg.messages);
+          setMarginComments(msg.marginComments);
+          setParticipants(msg.participants);
+          setIsGenerating(msg.isGenerating);
+          setGeneratingBy(msg.generatingBy);
+          setGeneratingModel(msg.generatingModel);
+          if (isFollowingRef.current) {
+            setViewedLeafIdState(msg.config.activeLeafId);
+          }
+          break;
+
+        case 'CONFIG_UPDATED':
+          setConfig(msg.config);
+          if (isFollowingRef.current) {
+            setViewedLeafIdState(msg.config.activeLeafId);
+          }
+          break;
+
+        case 'PARTICIPANTS_UPDATED':
+          setParticipants(msg.participants);
+          break;
+
+        case 'MESSAGE_ADDED':
+          setMessages((prev) => {
+            const exists = prev.find((m) => m.id === msg.message.id);
+            if (exists) return prev;
+            return [...prev, msg.message];
+          });
+          break;
+
+        case 'MESSAGE_RESET':
+          setMessages((prev) => {
+            const exists = prev.find((m) => m.id === msg.message.id);
+            if (!exists) return [...prev, msg.message];
+            return prev.map((m) => (m.id === msg.message.id ? msg.message : m));
+          });
+          break;
+
+        case 'STREAM_START':
+          setIsGenerating(true);
+          setGeneratingBy(msg.generatingBy);
+          setGeneratingModel(msg.modelId);
+          break;
+
+        case 'STREAM_CHUNK':
+          setMessages((prev) =>
+            prev.map((m) => {
+              if (m.id === msg.messageId) {
+                return {
+                  ...m,
+                  content: (m.content || '') + msg.chunk,
+                  isStreaming: true,
+                };
+              }
+              return m;
+            })
+          );
+          break;
+
+        case 'STREAM_END':
+          setMessages((prev) =>
+            prev.map((m) => {
+              if (m.id === msg.messageId) {
+                return {
+                  ...m,
+                  content: msg.fullContent,
+                  isStreaming: false,
+                  usage: msg.usage ?? m.usage,
+                  isDemo: msg.isDemo ?? m.isDemo,
+                };
+              }
+              return m;
+            })
+          );
+          break;
+
+        case 'STREAM_ERROR':
+          setMessages((prev) =>
+            prev.map((m) => {
+              if (m.id === msg.messageId) {
+                return {
+                  ...m,
+                  content: m.content ? `${m.content}\n\n⚠️ ${msg.error}` : `⚠️ ${msg.error}`,
+                  isStreaming: false,
+                };
+              }
+              return m;
+            })
+          );
+          break;
+
+        case 'MARGIN_COMMENT_ADDED':
+          setMarginComments((prev) => [...prev, msg.comment]);
+          break;
+
+        case 'MARGIN_COMMENT_RESOLVED':
+          setMarginComments((prev) =>
+            prev.map((c) => (c.id === msg.commentId ? { ...c, resolved: msg.resolved } : c))
+          );
+          break;
+
+        case 'GENERATION_STATUS':
+          setIsGenerating(msg.isGenerating);
+          setGeneratingBy(msg.generatingBy);
+          setGeneratingModel(msg.modelInfo);
+          break;
+      }
+    }
+
+    connect();
+
+    return () => {
+      isSubscribed = false;
+      if (reconnectTimeoutRef.current) {
+        clearTimeout(reconnectTimeoutRef.current);
+      }
+      if (wsRef.current) {
+        wsRef.current.close();
+      }
+    };
+  }, [roomId, participant]);
+
+  const effectiveLeafId = isFollowingShared ? config.activeLeafId : viewedLeafId;
+
+  const updateConfig = useCallback((partial: Partial<RoomConfig>) => {
+    sendWs({ type: 'UPDATE_CONFIG', config: partial });
+  }, [sendWs]);
+
+  const sendMessage = useCallback((content: string, role: 'user' | 'whisper' = 'user') => {
+    if (!participant || !content.trim()) return;
+    if (role !== 'whisper') {
+      setIsFollowingShared(true);
+    }
+    sendWs({
+      type: 'SEND_MESSAGE',
+      message: {
+        parentId: effectiveLeafId,
+        role,
+        authorName: participant.name,
+        authorColor: participant.color,
+        content: content.trim(),
+      },
+    });
+  }, [sendWs, participant, effectiveLeafId]);
+
+  const runPrompt = useCallback(
+    (promptText: string, apiKey?: string, systemPrompt?: string, provider?: ApiProviderChoice) => {
+      setIsFollowingShared(true);
+      sendWs({
+        type: 'RUN_PROMPT',
+        promptText,
+        apiKey,
+        systemPrompt,
+        provider,
+        activeLeafId: effectiveLeafId,
+      });
+    },
+    [sendWs, effectiveLeafId]
+  );
+
+  const stopGeneration = useCallback(() => {
+    sendWs({ type: 'STOP_GENERATION' });
+  }, [sendWs]);
+
+  const retryMessage = useCallback(
+    (messageId: string, apiKey?: string, systemPrompt?: string, provider?: ApiProviderChoice) => {
+      setIsFollowingShared(true);
+      sendWs({ type: 'RETRY_MESSAGE', messageId, apiKey, systemPrompt, provider });
+    },
+    [sendWs]
+  );
+
+  const addMarginComment = useCallback(
+    (
+      messageId: string,
+      text: string,
+      quotedText?: string,
+      parentCommentId?: string | null
+    ) => {
+      if (!participant || !text.trim()) return;
+      sendWs({
+        type: 'ADD_MARGIN_COMMENT',
+        comment: {
+          messageId,
+          parentCommentId: parentCommentId ?? null,
+          text: text.trim(),
+          quotedText,
+          authorName: participant.name,
+          authorColor: participant.color,
+        },
+      });
+    },
+    [sendWs, participant]
+  );
+
+  const resolveMarginComment = useCallback((commentId: string, resolved?: boolean) => {
+    sendWs({
+      type: 'RESOLVE_MARGIN_COMMENT',
+      commentId,
+      resolved,
+    });
+  }, [sendWs]);
+
+  const setActiveLeaf = useCallback((leafId: string) => {
+    setIsFollowingShared(true);
+    setViewedLeafIdState(leafId);
+    sendWs({
+      type: 'SET_ACTIVE_LEAF',
+      leafId,
+    });
+    sendWs({
+      type: 'SET_VIEWED_LEAF',
+      leafId,
+    });
+  }, [sendWs]);
+
+  const setViewedLeaf = useCallback((leafId: string | null) => {
+    setIsFollowingShared(leafId === config.activeLeafId);
+    setViewedLeafIdState(leafId);
+    sendWs({
+      type: 'SET_VIEWED_LEAF',
+      leafId,
+    });
+  }, [sendWs, config.activeLeafId]);
+
+  const returnToSharedBranch = useCallback(() => {
+    setIsFollowingShared(true);
+    setViewedLeafIdState(config.activeLeafId);
+    sendWs({
+      type: 'SET_VIEWED_LEAF',
+      leafId: config.activeLeafId,
+    });
+  }, [sendWs, config.activeLeafId]);
+
+  const clearHistory = useCallback(() => {
+    setIsFollowingShared(true);
+    setViewedLeafIdState(null);
+    sendWs({ type: 'CLEAR_HISTORY' });
+  }, [sendWs]);
+
+  return {
+    config,
+    messages,
+    marginComments,
+    participants,
+    isGenerating,
+    generatingBy,
+    generatingModel,
+    connected,
+    viewedLeafId: effectiveLeafId,
+    isFollowingShared,
+    updateConfig,
+    sendMessage,
+    runPrompt,
+    stopGeneration,
+    retryMessage,
+    addMarginComment,
+    resolveMarginComment,
+    setActiveLeaf,
+    setViewedLeaf,
+    returnToSharedBranch,
+    clearHistory,
+  };
+}
