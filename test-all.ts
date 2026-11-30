@@ -13,6 +13,11 @@ import { persistence } from './server/persistence';
 import { DEFAULT_CONFIG, getModelSelectOptions, PRESET_MODELS } from './src/lib/constants';
 import { seedSystemPrompt } from './src/lib/seedSystemPrompt';
 import { exportRoomToMarkdown } from './src/lib/exportUtils';
+import {
+  detectProviderFromKey,
+  isModelCompatibleWithProvider,
+  resolveKeyProvider,
+} from './src/lib/providers';
 import fs from 'fs';
 import path from 'path';
 
@@ -109,6 +114,7 @@ async function main() {
     await testInterruptedStreamRecovery();
     await testModelSelectAndClearDuringGeneration();
     await testSeedAndMarkdownExport();
+    await testProviderAwareModelGating();
   } catch (err) {
     testError = err;
   } finally {
@@ -787,6 +793,69 @@ async function testSeedAndMarkdownExport() {
     throw new Error('Markdown export missing live usage summary');
   }
   console.log('✅ Markdown export keeps whispers, comments, system prompt and usage');
+}
+
+// 10. Test provider detection and key-aware model compatibility
+async function testProviderAwareModelGating() {
+  console.log('\n--- 10. Testing Provider-Aware Model Gating ---');
+
+  const cases: Array<[string, 'google' | 'openrouter']> = [
+    ['AIzaSyExampleKey', 'google'],
+    ['AQ.Ab8RN6Example', 'google'],
+    ['  AIzaPaddedKey  ', 'google'],
+    ['sk-or-v1-example', 'openrouter'],
+    ['', 'openrouter'],
+  ];
+  for (const [key, expected] of cases) {
+    const actual = detectProviderFromKey(key);
+    if (actual !== expected) {
+      throw new Error(`detectProviderFromKey(${JSON.stringify(key)}) = ${actual}, want ${expected}`);
+    }
+  }
+
+  if (resolveKeyProvider('', 'auto') !== null) {
+    throw new Error('No key should resolve to no provider');
+  }
+  if (resolveKeyProvider('sk-or-v1-x', 'google') !== 'google') {
+    throw new Error('Explicit provider choice must override the key prefix');
+  }
+  if (resolveKeyProvider('AIzaKey', 'openrouter') !== 'openrouter') {
+    throw new Error('Explicit OpenRouter choice must override a Google-looking key');
+  }
+  if (resolveKeyProvider('sk-or-v1-x', 'auto') !== 'openrouter') {
+    throw new Error('Auto-detect should read the key prefix');
+  }
+
+  const compatibleWithGoogle = ['google/gemini-3.1-flash-lite', 'gemini-2.5-pro', 'GOOGLE/Gemini-3.1-Pro-Preview'];
+  for (const model of compatibleWithGoogle) {
+    if (!isModelCompatibleWithProvider(model, 'google')) {
+      throw new Error(`${model} should be usable with a Google key`);
+    }
+  }
+
+  const incompatibleWithGoogle = ['anthropic/claude-3.5-sonnet', 'openai/gpt-4o', 'meta-llama/llama-3.3-70b-instruct'];
+  for (const model of incompatibleWithGoogle) {
+    if (isModelCompatibleWithProvider(model, 'google')) {
+      throw new Error(`${model} must be flagged as unusable with a Google key`);
+    }
+  }
+
+  if (!isModelCompatibleWithProvider('anthropic/claude-3.5-sonnet', 'openrouter')) {
+    throw new Error('OpenRouter keys must accept third-party models');
+  }
+  if (!isModelCompatibleWithProvider('', 'google')) {
+    throw new Error('An empty model ID should not be flagged as incompatible');
+  }
+
+  const blockedPresets = PRESET_MODELS.filter(
+    (m) => !isModelCompatibleWithProvider(m.id, 'google')
+  ).length;
+  if (blockedPresets === 0) {
+    throw new Error('Expected some presets to be OpenRouter-only under a Google key');
+  }
+  console.log(
+    `✅ Provider gating flags ${blockedPresets}/${PRESET_MODELS.length} presets as OpenRouter-only under a Google key`
+  );
 }
 
 main().catch((err) => {
