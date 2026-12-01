@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { useParams } from 'next/navigation';
 import { Header } from '@/components/Header';
 import { Sidebar } from '@/components/Sidebar';
@@ -12,6 +12,7 @@ import { useYjsDoc } from '@/hooks/useYjsDoc';
 import { useCoPromptRoom } from '@/hooks/useCoPromptRoom';
 import { Participant, ApiProviderChoice } from '@/types/room';
 import { getRandomFunName, getRandomParticipantColor, generateShortId } from '@/lib/colors';
+import { incompatibleModelReason, resolveKeyProvider } from '@/lib/providers';
 
 export default function RoomPage() {
   const params = useParams();
@@ -125,12 +126,22 @@ export default function RoomPage() {
     retryMessage(messageId, apiKey || undefined, systemPromptText, apiProvider);
   };
 
+  const keyProvider = useMemo(
+    () => resolveKeyProvider(apiKey, apiProvider),
+    [apiKey, apiProvider]
+  );
+  const blockedReason = useMemo(
+    () => incompatibleModelReason(config.modelA, config.modelB, config.compareMode, keyProvider),
+    [config.modelA, config.modelB, config.compareMode, keyProvider]
+  );
+
   const handleRunPrompt = (text: string, isWhisper: boolean) => {
     if (isWhisper) {
       sendMessage(text, 'whisper');
-    } else {
-      runPrompt(text, apiKey || undefined, systemPromptText, apiProvider);
+      return;
     }
+    if (blockedReason) return;
+    runPrompt(text, apiKey || undefined, systemPromptText, apiProvider);
   };
 
   return (
@@ -200,6 +211,7 @@ export default function RoomPage() {
             modelA={config.modelA}
             modelB={config.modelB}
             compareMode={config.compareMode}
+            blockedReason={blockedReason}
             onRunPrompt={handleRunPrompt}
             onStopGeneration={stopGeneration}
             onOpenShortcuts={() => setIsShortcutsOpen(true)}
