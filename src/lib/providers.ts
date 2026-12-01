@@ -39,6 +39,27 @@ export function providerLabel(provider: LlmProvider): string {
   return provider === 'google' ? 'Google AI Studio' : 'OpenRouter';
 }
 
+/**
+ * Why a Run would be pointless with the current key, or null when it would work.
+ * Whisper messages never call a model, so they are unaffected by this.
+ */
+export function incompatibleModelReason(
+  modelA: string,
+  modelB: string,
+  compareMode: boolean,
+  provider: LlmProvider | null
+): string | null {
+  if (!provider) return null;
+  const suffix = `${providerLabel(provider)} can only call Gemini models.`;
+  if (!isModelCompatibleWithProvider(modelA, provider)) {
+    return `Model A (${modelA}) needs an OpenRouter key — ${suffix}`;
+  }
+  if (compareMode && !isModelCompatibleWithProvider(modelB, provider)) {
+    return `Model B (${modelB}) needs an OpenRouter key — ${suffix}`;
+  }
+  return null;
+}
+
 /** Model id as the provider's catalog lists it (Google drops the `google/` prefix). */
 export function catalogModelId(modelId: string, provider: LlmProvider): string {
   const id = modelId.trim().toLowerCase();

@@ -15,6 +15,7 @@ import { seedSystemPrompt } from './src/lib/seedSystemPrompt';
 import { exportRoomToMarkdown } from './src/lib/exportUtils';
 import {
   detectProviderFromKey,
+  incompatibleModelReason,
   isModelCompatibleWithProvider,
   resolveKeyProvider,
 } from './src/lib/providers';
@@ -856,6 +857,31 @@ async function testProviderAwareModelGating() {
   console.log(
     `✅ Provider gating flags ${blockedPresets}/${PRESET_MODELS.length} presets as OpenRouter-only under a Google key`
   );
+
+  // Run guard message
+  if (incompatibleModelReason('google/gemini-3.1-flash-lite', 'openai/gpt-4o', false, 'google') !== null) {
+    throw new Error('A compatible Model A should not block Run');
+  }
+  if (incompatibleModelReason('anthropic/claude-3.5-sonnet', 'openai/gpt-4o', false, null) !== null) {
+    throw new Error('No key (demo mode) must never block Run');
+  }
+
+  const reasonA = incompatibleModelReason('anthropic/claude-3.5-sonnet', 'google/gemini-3.1-flash-lite', false, 'google');
+  if (!reasonA || !reasonA.includes('Model A') || !reasonA.includes('anthropic/claude-3.5-sonnet')) {
+    throw new Error(`Model A block reason was wrong: ${reasonA}`);
+  }
+
+  if (incompatibleModelReason('google/gemini-3.1-flash-lite', 'openai/gpt-4o', false, 'google') !== null) {
+    throw new Error('Model B must not block Run while compare mode is off');
+  }
+  const reasonB = incompatibleModelReason('google/gemini-3.1-flash-lite', 'openai/gpt-4o', true, 'google');
+  if (!reasonB || !reasonB.includes('Model B')) {
+    throw new Error(`Model B block reason was wrong: ${reasonB}`);
+  }
+  if (incompatibleModelReason('anthropic/claude-3.5-sonnet', 'openai/gpt-4o', true, 'openrouter') !== null) {
+    throw new Error('OpenRouter keys must never block Run');
+  }
+  console.log('✅ Run guard blocks only the incompatible model, and never in demo or OpenRouter mode');
 }
 
 main().catch((err) => {
