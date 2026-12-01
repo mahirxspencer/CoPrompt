@@ -9,7 +9,7 @@ import {
   ArrowLeft,
   ArrowDown
 } from 'lucide-react';
-import { MessageNode, MarginComment, Participant, RoomConfig } from '@/types/room';
+import { MessageNode, MarginComment, Participant, RoomConfig, LlmProvider } from '@/types/room';
 import { getActiveBranchPath, getVisibleBranchMessages, getAllBranchLeaves } from '@/lib/branchUtils';
 import { MessageItem } from './MessageItem';
 import { CompareItem } from './CompareItem';
@@ -35,6 +35,7 @@ interface WorkspaceProps {
   onResolveMarginComment: (commentId: string, resolved?: boolean) => void;
   onRetryMessage: (messageId: string) => void;
   onClearHistory: () => void;
+  keyProvider?: LlmProvider | null;
 }
 
 export function Workspace({
@@ -53,6 +54,7 @@ export function Workspace({
   onResolveMarginComment,
   onRetryMessage,
   onClearHistory,
+  keyProvider = null,
 }: WorkspaceProps) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const [showScrollBottom, setShowScrollBottom] = useState(false);
@@ -106,6 +108,7 @@ export function Workspace({
           onAddMarginComment={onAddMarginComment}
           onResolveMarginComment={onResolveMarginComment}
           onRetryMessage={onRetryMessage}
+          keyProvider={keyProvider}
         />
       );
     } else {
@@ -120,6 +123,7 @@ export function Workspace({
           onAddMarginComment={onAddMarginComment}
           onResolveMarginComment={onResolveMarginComment}
           onRetryMessage={onRetryMessage}
+          keyProvider={keyProvider}
         />
       );
     }

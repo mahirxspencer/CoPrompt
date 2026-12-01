@@ -13,10 +13,11 @@ import {
   Sparkles,
   RotateCcw
 } from 'lucide-react';
-import { MessageNode, MarginComment, Participant } from '@/types/room';
+import { MessageNode, MarginComment, Participant, LlmProvider } from '@/types/room';
 import { MarginComments } from './MarginComments';
 import { CodeBlock } from './CodeBlock';
 import { estimateCostUsd, formatTokens, formatUsd } from '@/lib/pricing';
+import { isModelBlockedForProvider, providerLabel } from '@/lib/providers';
 
 interface MessageItemProps {
   message: MessageNode;
@@ -31,6 +32,7 @@ interface MessageItemProps {
   ) => void;
   onResolveMarginComment: (commentId: string, resolved?: boolean) => void;
   onRetryMessage: (messageId: string) => void;
+  keyProvider?: LlmProvider | null;
 }
 
 export function MessageItem({
@@ -41,10 +43,13 @@ export function MessageItem({
   onAddMarginComment,
   onResolveMarginComment,
   onRetryMessage,
+  keyProvider = null,
 }: MessageItemProps) {
   const [copied, setCopied] = useState(false);
   const [showAddComment, setShowAddComment] = useState(false);
   const [commentInput, setCommentInput] = useState('');
+
+  const retryBlocked = isModelBlockedForProvider(message.modelId, keyProvider);
 
   const handleCopy = () => {
     navigator.clipboard.writeText(message.content);
@@ -129,8 +134,13 @@ export function MessageItem({
           {isAssistant && !message.isStreaming && message.content.startsWith('⚠️') && (
             <button
               onClick={() => onRetryMessage(message.id)}
-              className="flex items-center gap-1 rounded-md px-2 py-1 text-[11px] text-red-300 hover:bg-dark-700 hover:text-red-200 transition"
-              title="Regenerate this response with the same model"
+              disabled={retryBlocked}
+              className="flex items-center gap-1 rounded-md px-2 py-1 text-[11px] text-red-300 hover:bg-dark-700 hover:text-red-200 transition disabled:cursor-not-allowed disabled:text-gray-500 disabled:hover:bg-transparent"
+              title={
+                retryBlocked
+                  ? `${providerLabel(keyProvider!)} keys can only call Gemini models`
+                  : 'Regenerate this response with the same model'
+              }
             >
               <RotateCcw className="h-3 w-3" />
               <span className="hidden sm:inline">Retry</span>

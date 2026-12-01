@@ -13,10 +13,11 @@ import {
   CheckCircle2,
   RotateCcw
 } from 'lucide-react';
-import { MessageNode, MarginComment, Participant } from '@/types/room';
+import { MessageNode, MarginComment, Participant, LlmProvider } from '@/types/room';
 import { MarginComments } from './MarginComments';
 import { CodeBlock } from './CodeBlock';
 import { estimateCostUsd, formatTokens, formatUsd } from '@/lib/pricing';
+import { isModelBlockedForProvider, providerLabel } from '@/lib/providers';
 
 interface CompareItemProps {
   messages: MessageNode[];
@@ -33,6 +34,7 @@ interface CompareItemProps {
   ) => void;
   onResolveMarginComment: (commentId: string, resolved?: boolean) => void;
   onRetryMessage: (messageId: string) => void;
+  keyProvider?: LlmProvider | null;
 }
 
 export function CompareItem({
@@ -45,6 +47,7 @@ export function CompareItem({
   onAddMarginComment,
   onResolveMarginComment,
   onRetryMessage,
+  keyProvider = null,
 }: CompareItemProps) {
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
@@ -64,6 +67,7 @@ export function CompareItem({
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
         {messages.map((msg, index) => {
           const isWinner = activeLeafId === msg.id;
+          const retryBlocked = isModelBlockedForProvider(msg.modelId, keyProvider);
           const comments = marginComments.filter((c) => c.messageId === msg.id);
 
           return (
@@ -177,8 +181,13 @@ export function CompareItem({
                   {!msg.isStreaming && msg.content.startsWith('⚠️') && (
                     <button
                       onClick={() => onRetryMessage(msg.id)}
-                      className="flex items-center gap-1 rounded-md px-2 py-1 text-[11px] text-red-300 hover:bg-dark-750 hover:text-red-200 transition"
-                      title="Regenerate this response with the same model"
+                      disabled={retryBlocked}
+                      className="flex items-center gap-1 rounded-md px-2 py-1 text-[11px] text-red-300 hover:bg-dark-750 hover:text-red-200 transition disabled:cursor-not-allowed disabled:text-gray-500 disabled:hover:bg-transparent"
+                      title={
+                        retryBlocked
+                          ? `${providerLabel(keyProvider!)} keys can only call Gemini models`
+                          : 'Regenerate this response with the same model'
+                      }
                     >
                       <RotateCcw className="h-3 w-3" />
                       <span>Retry</span>
