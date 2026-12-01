@@ -16,6 +16,7 @@ import { exportRoomToMarkdown } from './src/lib/exportUtils';
 import {
   detectProviderFromKey,
   incompatibleModelReason,
+  isModelBlockedForProvider,
   isModelCompatibleWithProvider,
   resolveKeyProvider,
 } from './src/lib/providers';
@@ -882,6 +883,21 @@ async function testProviderAwareModelGating() {
     throw new Error('OpenRouter keys must never block Run');
   }
   console.log('✅ Run guard blocks only the incompatible model, and never in demo or OpenRouter mode');
+
+  // Retry gates on the message's own model, not the room's current selection
+  if (isModelBlockedForProvider('anthropic/claude-3.5-sonnet', 'google') !== true) {
+    throw new Error('Retry must be blocked for a third-party message under a Google key');
+  }
+  if (isModelBlockedForProvider('google/gemini-3.1-flash-lite', 'google') !== false) {
+    throw new Error('Retry must stay available for a Gemini message under a Google key');
+  }
+  if (isModelBlockedForProvider('anthropic/claude-3.5-sonnet', 'openrouter') !== false) {
+    throw new Error('Retry must stay available under an OpenRouter key');
+  }
+  if (isModelBlockedForProvider(undefined, 'google') !== false) {
+    throw new Error('Retry must not be blocked when a message has no model id');
+  }
+  console.log('✅ Retry is gated on the message model and stays usable for Gemini or demo messages');
 }
 
 main().catch((err) => {

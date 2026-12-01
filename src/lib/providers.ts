@@ -40,6 +40,18 @@ export function providerLabel(provider: LlmProvider): string {
 }
 
 /**
+ * Whether a single message's model can be regenerated with this key. Used by Retry,
+ * which reuses the message's own model rather than the room's current selection.
+ */
+export function isModelBlockedForProvider(
+  modelId: string | null | undefined,
+  provider: LlmProvider | null
+): boolean {
+  if (!provider || !modelId) return false;
+  return !isModelCompatibleWithProvider(modelId, provider);
+}
+
+/**
  * Why a Run would be pointless with the current key, or null when it would work.
  * Whisper messages never call a model, so they are unaffected by this.
  */

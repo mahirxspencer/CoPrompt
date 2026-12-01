@@ -12,7 +12,11 @@ import { useYjsDoc } from '@/hooks/useYjsDoc';
 import { useCoPromptRoom } from '@/hooks/useCoPromptRoom';
 import { Participant, ApiProviderChoice } from '@/types/room';
 import { getRandomFunName, getRandomParticipantColor, generateShortId } from '@/lib/colors';
-import { incompatibleModelReason, resolveKeyProvider } from '@/lib/providers';
+import {
+  incompatibleModelReason,
+  isModelBlockedForProvider,
+  resolveKeyProvider,
+} from '@/lib/providers';
 
 export default function RoomPage() {
   const params = useParams();
@@ -123,6 +127,9 @@ export default function RoomPage() {
   };
 
   const handleRetryMessage = (messageId: string) => {
+    // Retry reuses the message's own model, so gate on that rather than the room's.
+    const target = messages.find((m) => m.id === messageId);
+    if (isModelBlockedForProvider(target?.modelId, keyProvider)) return;
     retryMessage(messageId, apiKey || undefined, systemPromptText, apiProvider);
   };
 
@@ -196,6 +203,7 @@ export default function RoomPage() {
             onResolveMarginComment={resolveMarginComment}
             onRetryMessage={handleRetryMessage}
             onClearHistory={clearHistory}
+            keyProvider={keyProvider}
           />
 
           <Composer
