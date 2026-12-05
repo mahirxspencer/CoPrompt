@@ -72,10 +72,10 @@ Set `COPROMPT_DEMO_STREAM=false` to disable the demo stream and return an error 
 | `npm run server` | Real-time server only |
 | `npm run build` / `npm start` | Production Next.js build and serve (run the server too) |
 | `npm test` | Self-contained verification suite (see below) |
-| `npm run clean` | Delete test rooms (`test-*`, `tmp-*`) and their temp/corrupt artifacts from `data/` |
+| `npm run clean` | Delete test rooms (`test-*`, `tmp-*`) and their temp/corrupt/foreign artifacts from `data/` |
 | `npm run clean:all` | Delete every room, artifact and Yjs doc |
 
-`npm test` starts its own server on a random port with the provider keys blanked, so every prompt in the suite takes the local demo stream and no test can spend credits. It runs 18 sections (multiplayer/Yjs, whisper isolation, margin threads, branching/compare, demo streaming and pricing, Yjs persistence with collision-free room IDs and corrupt-doc preservation, interrupted-stream recovery with atomic room/Yjs saves, corrupt-file preservation and in-room recovery notices, model selectors and clear-during-generation, prompt seeding and export, turn deletion with stale-chip/view-repair rules, fork branch creation plus branch deletion and same-model compare demotion over the socket, a two-client branch-delete refusal that names the viewer, the refusal notice's replacement, auto-dismiss and banner rendering, a real two-client refusal, the Workspace branch-delete control, banner, Dismiss and timeout flowing through the mounted room hook and Workspace, the socket test client rejecting partial-then-error replies, a reloaded client whose replacement socket ignores the superseded connection and survives its close, a socket that leaves no ghost participant behind when it joins a new room, and a reconnecting viewer whose branch protection survives both the replacement join and the new socket), and deletes the room files it created.
+`npm test` starts its own server on a random port with the provider keys blanked, so every prompt in the suite takes the local demo stream and no test can spend credits. It runs 18 sections (multiplayer/Yjs, whisper isolation, margin threads, branching/compare, demo streaming and pricing, Yjs persistence with collision-free room IDs, corrupt-doc preservation and save-failure reporting, interrupted-stream recovery with atomic room/Yjs saves, corrupt-file preservation and in-room recovery notices, model selectors and clear-during-generation, prompt seeding and export, turn deletion with stale-chip/view-repair rules, fork branch creation plus branch deletion and same-model compare demotion over the socket, a two-client branch-delete refusal that names the viewer, the refusal notice's replacement, auto-dismiss and banner rendering, a real two-client refusal, the Workspace branch-delete control, banner, Dismiss and timeout flowing through the mounted room hook and Workspace, the socket test client rejecting partial-then-error replies, a reloaded client whose replacement socket ignores the superseded connection and survives its close, a socket that leaves no ghost participant behind when it joins a new room, and a reconnecting viewer whose branch protection survives both the replacement join and the new socket), and deletes the room files it created.
 
 ## Data layout
 
@@ -83,15 +83,16 @@ Set `COPROMPT_DEMO_STREAM=false` to disable the demo stream and return an error 
 data/rooms/<roomId>.json          messages for a canonical lowercase room ID
 data/rooms/x_<sha256>.json        messages for any other room ID
 data/rooms/<name>.json.corrupt-<timestamp>   preserved unreadable room, if any
+data/rooms/<name>.json.foreign-<timestamp>   file belonging to another room, moved aside
 data/rooms/<name>.json.tmp        in-flight save, only present during a crash
 data/ydocs/coprompt-room-<roomId>.bin   Yjs state: system instructions + shared prompt
 data/ydocs/x_<sha256>.bin         Yjs state for any other room ID
 data/ydocs/<name>.bin.corrupt-<timestamp>   preserved unreadable Yjs doc, if any
 ```
 
-Canonical IDs use lowercase letters, digits, `_` and `-` (up to 64 characters). Room IDs containing anything else are hashed, so `a/b` and `a b` can never share a file. Old sanitized room JSON files are read only when their stored `id` matches the requested room; a genuine legacy room moves to its hashed name on the next save. Legacy Yjs filenames cannot prove ownership and are not read.
+Canonical IDs use lowercase letters, digits, `_` and `-` (up to 64 characters). Room IDs containing anything else are hashed, so `a/b` and `a b` can never share a file. Old sanitized room JSON files are read only when their stored `id` matches the requested room; a genuine legacy room moves to its hashed name on the next save. Legacy Yjs filenames cannot prove ownership and are not read; when one is found, the room notices it and points at the manual recovery location.
 
-Rooms are created on first join; there is no database. Room files are written to a synced temp file and renamed into place, so a failed save keeps the previous version. If a room file cannot be read, it is moved to a `.corrupt-<timestamp>` backup and the room starts fresh; inspect that file or restore it as `<roomId>.json` to recover it. Back up or delete the folder to reset.
+Rooms are created on first join; there is no database. Room JSON and Yjs documents are written to a synced temp file and renamed into place, so a failed save keeps the previous version. If a file cannot be read, or a room file's stored `id` belongs to another room, it is moved to a preserved backup and the room starts fresh; inspect that file or restore it to recover it. When a file cannot even be moved aside, saves for that room are refused so the only copy is never overwritten. Back up or delete the folder to reset.
 
 ## Project map
 

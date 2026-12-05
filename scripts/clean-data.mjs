@@ -35,7 +35,10 @@ const removedDocs = [];
 
 // Room artifacts include the room JSON, an in-flight temp file, and corruption backups.
 const isRoomArtifact = (file) =>
-  file.endsWith('.json') || file.endsWith('.json.tmp') || file.includes('.json.corrupt-');
+  file.endsWith('.json') ||
+  file.endsWith('.json.tmp') ||
+  file.includes('.json.corrupt-') ||
+  file.includes('.json.foreign-');
 
 for (const file of listFiles(ROOMS_DIR)) {
   if (!isRoomArtifact(file)) continue;
@@ -44,9 +47,14 @@ for (const file of listFiles(ROOMS_DIR)) {
   removedRooms.push(file);
 }
 
+const isYjsArtifact = (file) =>
+  file.endsWith('.bin') || file.endsWith('.bin.tmp') || file.includes('.bin.corrupt-');
+
 for (const file of listFiles(YDOCS_DIR)) {
-  if (!file.endsWith('.bin') && !file.endsWith('.bin.tmp')) continue;
-  const roomName = file.replace(/^coprompt-room-/, '').replace(/\.bin(?:\.tmp)?$/, '');
+  if (!isYjsArtifact(file)) continue;
+  const roomName = file
+    .replace(/^coprompt-room-/, '')
+    .replace(/\.bin(?:\.tmp|\.corrupt-\d+)?$/, '');
   if (!removeAll && !TEST_PREFIX.test(roomName)) continue;
   fs.unlinkSync(path.join(YDOCS_DIR, file));
   removedDocs.push(file);
