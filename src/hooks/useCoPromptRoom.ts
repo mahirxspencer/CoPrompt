@@ -12,6 +12,7 @@ import {
   DeleteMode
 } from '@/types/room';
 import { DEFAULT_CONFIG } from '@/lib/constants';
+import { Notice, isNoticeCurrent, pushNotice, scheduleNoticeDismiss } from '@/lib/notice';
 
 interface UseCoPromptRoomReturn {
   config: RoomConfig;
@@ -67,8 +68,7 @@ export function useCoPromptRoom(roomId: string, participant: Participant | null)
   const [generatingBy, setGeneratingBy] = useState<string | undefined>();
   const [generatingModel, setGeneratingModel] = useState<string | undefined>();
   const [connected, setConnected] = useState<boolean>(false);
-  // Stored with a sequence so an identical refusal restarts the dismiss timer too.
-  const [noticeState, setNoticeState] = useState<{ seq: number; text: string } | null>(null);
+  const [noticeState, setNoticeState] = useState<Notice | null>(null);
 
   // Local branch viewing state (separate from shared room head config.activeLeafId)
   const [viewedLeafId, setViewedLeafIdState] = useState<string | null>(null);
@@ -256,7 +256,7 @@ export function useCoPromptRoom(roomId: string, participant: Participant | null)
           break;
 
         case 'DELETE_REFUSED':
-          setNoticeState((prev) => ({ seq: (prev?.seq ?? 0) + 1, text: msg.reason }));
+          setNoticeState((prev) => pushNotice(prev, msg.reason));
           break;
 
         case 'GENERATION_STATUS':
@@ -420,11 +420,14 @@ export function useCoPromptRoom(roomId: string, participant: Participant | null)
   const dismissNotice = useCallback(() => setNoticeState(null), []);
   const notice = noticeState?.text ?? null;
 
-  // A refusal is worth reading, not a permanent banner.
+  // A refusal is worth reading, not a permanent banner. The sequence guard means a
+  // timer for an older refusal cannot clear a newer one that replaced it.
   useEffect(() => {
     if (!noticeState) return;
-    const timer = setTimeout(() => setNoticeState(null), 6000);
-    return () => clearTimeout(timer);
+    const seq = noticeState.seq;
+    return scheduleNoticeDismiss(() => {
+      setNoticeState((prev) => (isNoticeCurrent(prev, seq) ? null : prev));
+    });
   }, [noticeState]);
 
   return {

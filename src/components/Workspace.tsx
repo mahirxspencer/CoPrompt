@@ -25,6 +25,7 @@ import {
 } from '@/lib/branchUtils';
 import { MessageItem } from './MessageItem';
 import { CompareItem } from './CompareItem';
+import { NoticeBanner } from './NoticeBanner';
 
 interface WorkspaceProps {
   messages: MessageNode[];
@@ -289,19 +290,7 @@ export function Workspace({
       </div>
 
       {/* Last refused action (e.g. a branch delete that raced with a teammate) */}
-      {notice && (
-        <div className="flex items-center justify-between gap-3 border-b border-amber-500/30 bg-amber-500/10 px-4 py-1.5 text-xs text-amber-200">
-          <span>{notice}</span>
-          {onDismissNotice && (
-            <button
-              onClick={onDismissNotice}
-              className="shrink-0 rounded px-1.5 py-0.5 text-[11px] font-semibold text-amber-300/80 hover:bg-amber-500/15 hover:text-amber-100 transition"
-            >
-              Dismiss
-            </button>
-          )}
-        </div>
-      )}
+      <NoticeBanner notice={notice} onDismiss={onDismissNotice} />
 
       {/* Local View / Fork Banner */}
       {!isFollowingShared && effectiveLeafId && (

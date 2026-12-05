@@ -11,6 +11,15 @@ import {
   getDeletableBranchIds,
 } from './src/lib/branchUtils';
 import { buildDeleteCopy } from './src/lib/deleteCopy';
+import React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { NoticeBanner } from './src/components/NoticeBanner';
+import {
+  NOTICE_DURATION_MS,
+  isNoticeCurrent,
+  pushNotice,
+  scheduleNoticeDismiss,
+} from './src/lib/notice';
 import { MessageNode, MarginComment, Participant, RoomConfig } from './src/types/room';
 import { roomManager } from './server/roomManager';
 import { streamSingleModelResponse } from './server/llmStreamer';
@@ -476,6 +485,85 @@ async function testTwoClientBranchDeleteRefusal(roomWsUrl: string) {
   bob.ws.close();
 }
 
+// 14. Test the refusal notice's sequence, dismiss timer, and banner rendering
+async function testNoticeBannerAndDismissal() {
+  console.log('\n--- 14. Testing Refusal Notice Banner & Dismissal ---');
+
+  const first = pushNotice(null, 'Bob is viewing that branch.');
+  if (first.seq !== 1 || first.text !== 'Bob is viewing that branch.') {
+    throw new Error('The first refusal was not recorded');
+  }
+
+  const repeated = pushNotice(first, 'Bob is viewing that branch.');
+  if (repeated.seq !== first.seq + 1) {
+    throw new Error('An identical refusal did not restart the notice timer');
+  }
+
+  const replaced = pushNotice(repeated, 'The room head moved.');
+  if (replaced.text !== 'The room head moved.' || replaced.seq !== repeated.seq + 1) {
+    throw new Error('A new refusal did not replace the previous notice');
+  }
+
+  if (!isNoticeCurrent(replaced, replaced.seq)) {
+    throw new Error('The current notice was treated as stale');
+  }
+  if (isNoticeCurrent(replaced, repeated.seq) || isNoticeCurrent(null, 1)) {
+    throw new Error('A stale timer could dismiss the wrong notice');
+  }
+  console.log('✅ Refusal notices replace their text and only the current one may be dismissed');
+
+  if (NOTICE_DURATION_MS !== 6000) {
+    throw new Error(`Notice lifetime changed to ${NOTICE_DURATION_MS}ms without updating its test`);
+  }
+
+  let fired = 0;
+  const cancelFired = scheduleNoticeDismiss(() => {
+    fired += 1;
+  }, 30);
+  await new Promise((resolve) => setTimeout(resolve, 80));
+  cancelFired();
+  if (fired !== 1) {
+    throw new Error(`Scheduled dismiss fired ${fired} times, expected once`);
+  }
+
+  let cancelledFired = 0;
+  const cancelBeforeFire = scheduleNoticeDismiss(() => {
+    cancelledFired += 1;
+  }, 40);
+  cancelBeforeFire();
+  await new Promise((resolve) => setTimeout(resolve, 90));
+  if (cancelledFired !== 0) {
+    throw new Error('A cancelled notice timer still fired');
+  }
+  console.log('✅ The notice timer fires once and cancels cleanly');
+
+  const shown = renderToStaticMarkup(
+    React.createElement(NoticeBanner, {
+      notice: 'Bob is viewing that branch.',
+      onDismiss: () => {},
+    })
+  );
+  if (
+    !shown.includes('Bob is viewing that branch.') ||
+    !shown.includes('Dismiss') ||
+    !shown.includes('role="status"')
+  ) {
+    throw new Error(`Notice banner did not render as an announced refusal: ${shown}`);
+  }
+
+  const withoutDismiss = renderToStaticMarkup(
+    React.createElement(NoticeBanner, { notice: 'Read only.' })
+  );
+  if (withoutDismiss.includes('Dismiss')) {
+    throw new Error('Notice banner offered a dismiss control without a handler');
+  }
+
+  if (renderToStaticMarkup(React.createElement(NoticeBanner, { notice: null })) !== '') {
+    throw new Error('Notice banner rendered while there was no notice');
+  }
+  console.log('✅ The banner renders the refusal with a dismiss control and nothing when idle');
+}
+
 async function main() {
   const TEST_PORT = await getAvailablePort();
   const roomWsUrl = `ws://localhost:${TEST_PORT}/ws`;
@@ -525,6 +613,7 @@ async function main() {
     await testTurnDeletion();
     await testBranchCreationAndDeletionOverWs(roomWsUrl);
     await testTwoClientBranchDeleteRefusal(roomWsUrl);
+    await testNoticeBannerAndDismissal();
   } catch (err) {
     testError = err;
   } finally {
