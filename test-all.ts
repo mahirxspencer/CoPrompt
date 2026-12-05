@@ -11,7 +11,7 @@ import {
   getDeletableBranchIds,
 } from './src/lib/branchUtils';
 import { buildDeleteCopy } from './src/lib/deleteCopy';
-import { MessageNode, MarginComment, Participant } from './src/types/room';
+import { MessageNode, MarginComment, Participant, RoomConfig } from './src/types/room';
 import { roomManager } from './server/roomManager';
 import { streamSingleModelResponse } from './server/llmStreamer';
 import { estimateCostUsd, summarizeUsage } from './src/lib/pricing';
@@ -302,7 +302,7 @@ async function testTwoClientBranchDeleteRefusal(roomWsUrl: string) {
 
   interface ClientState {
     messages: MessageNode[];
-    config: any;
+    config: RoomConfig | null;
     participants: Participant[];
     refusals: string[];
     isGenerating: boolean;
@@ -380,17 +380,22 @@ async function testTwoClientBranchDeleteRefusal(roomWsUrl: string) {
   alice.ws.send(
     JSON.stringify({ type: 'RUN_PROMPT', promptText: 'Shared prompt', activeLeafId: null })
   );
-  await until(
-    'shared answer',
-    () =>
+  await until('shared answer', () => {
+    const reply = alice.state.messages.find((m) => m.role === 'assistant');
+    return (
       !alice.state.isGenerating &&
       alice.state.messages.length === 2 &&
-      alice.state.messages.filter((m) => m.role === 'assistant').length === 1
-  );
+      Boolean(reply?.content) &&
+      !reply!.content.startsWith('⚠️')
+    );
+  });
 
   const sharedPrompt = alice.state.messages.find((m) => m.role === 'user');
   const sharedAnswer = alice.state.messages.find((m) => m.role === 'assistant');
   if (!sharedPrompt || !sharedAnswer) throw new Error('Shared turn was not created');
+  if (!sharedAnswer.content || sharedAnswer.content.startsWith('⚠️')) {
+    throw new Error('Shared answer did not stream cleanly');
+  }
 
   alice.ws.send(
     JSON.stringify({
@@ -412,6 +417,14 @@ async function testTwoClientBranchDeleteRefusal(roomWsUrl: string) {
     (m) => m.role === 'assistant' && m.parentId === forkedPrompt?.id
   );
   if (!forkedPrompt || !forkedAnswer) throw new Error('Forked turn was not created');
+  if (forkedPrompt.parentId !== sharedPrompt.id) {
+    throw new Error(
+      `Fork prompt attached to ${forkedPrompt.parentId}, expected the shared prompt ${sharedPrompt.id}`
+    );
+  }
+  if (!forkedAnswer.content || forkedAnswer.content.startsWith('⚠️')) {
+    throw new Error('Forked answer did not stream cleanly');
+  }
 
   // Park the room head on the shared branch; the fork becomes deletable from Alice's view.
   alice.ws.send(JSON.stringify({ type: 'SET_ACTIVE_LEAF', leafId: sharedAnswer.id }));
