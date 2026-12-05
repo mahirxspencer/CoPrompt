@@ -221,8 +221,11 @@ async function testBranchCreationAndDeletionOverWs(roomWsUrl: string) {
     name: 'Alice',
     color: '#3b82f6',
   });
+  // An error reply is content too, so it must not stand in for a clean demo stream.
   const finishedReplies = () =>
-    state.messages.filter((m) => m.role === 'assistant' && m.content.length > 0);
+    state.messages.filter(
+      (m) => m.role === 'assistant' && m.content.length > 0 && !m.content.startsWith('⚠️')
+    );
   const lastRefusal = () => state.refusals[state.refusals.length - 1];
 
   // First turn over the wire: prompt, streamed reply, head on the reply, one branch.
@@ -239,6 +242,9 @@ async function testBranchCreationAndDeletionOverWs(roomWsUrl: string) {
   const firstAnswer = state.messages.find((m) => m.role === 'assistant');
   if (!firstPrompt || !firstAnswer) {
     throw new Error('First turn did not produce a prompt and a reply');
+  }
+  if (!firstAnswer.content || firstAnswer.content.startsWith('⚠️')) {
+    throw new Error('First answer did not stream cleanly');
   }
   if (state.config?.activeLeafId !== firstAnswer.id) {
     throw new Error(`Head should sit on the first reply, got ${state.config?.activeLeafId}`);
@@ -263,6 +269,9 @@ async function testBranchCreationAndDeletionOverWs(roomWsUrl: string) {
   );
   if (!forkedPrompt || !forkedAnswer) {
     throw new Error('Fork run did not produce a prompt and a reply');
+  }
+  if (!forkedAnswer.content || forkedAnswer.content.startsWith('⚠️')) {
+    throw new Error('Forked answer did not stream cleanly');
   }
   if (forkedPrompt.parentId !== firstPrompt.id) {
     throw new Error(
@@ -317,12 +326,16 @@ async function testBranchCreationAndDeletionOverWs(roomWsUrl: string) {
   console.log('✅ Branch delete removes the fork back to its parent and keeps the head branch');
 
   // The surviving branch is the whole conversation, so it is no longer deletable.
+  clearRefusals();
   send({ type: 'DELETE_BRANCH', leafId: firstAnswer.id });
-  await sleep(400);
+  await until('only branch refusal', () => state.refusals.length > 0);
+  if (!lastRefusal()?.includes('no fork above it')) {
+    throw new Error(`Only-branch refusal did not explain why: ${lastRefusal()}`);
+  }
   if (state.messages.length !== 2) {
     throw new Error('Deleting the only remaining branch was allowed');
   }
-  console.log('✅ Branch delete refuses the only remaining branch');
+  console.log('✅ Branch delete refuses the only remaining branch and says why');
 
   // Compare mode with the same model on both sides is demoted to one run, not two.
   const sharedModel = 'google/gemini-2.5-flash';
@@ -390,12 +403,10 @@ async function testTwoClientBranchDeleteRefusal(roomWsUrl: string) {
   const bob = await openRoomClient(roomWsUrl, roomId, {
     clientId: 'two_b',
     name: 'Bob',
-    color: '#22c55e',
+    color: '#3b82f6',
   });
 
-  alice.ws.send(
-    JSON.stringify({ type: 'RUN_PROMPT', promptText: 'Shared prompt', activeLeafId: null })
-  );
+  alice.send({ type: 'RUN_PROMPT', promptText: 'Shared prompt', activeLeafId: null });
   await until('shared answer', () => {
     const reply = alice.state.messages.find((m) => m.role === 'assistant');
     return (
@@ -413,13 +424,11 @@ async function testTwoClientBranchDeleteRefusal(roomWsUrl: string) {
     throw new Error('Shared answer did not stream cleanly');
   }
 
-  alice.ws.send(
-    JSON.stringify({
-      type: 'RUN_PROMPT',
-      promptText: 'Forked prompt',
-      activeLeafId: sharedPrompt.id,
-    })
-  );
+  alice.send({
+    type: 'RUN_PROMPT',
+    promptText: 'Forked prompt',
+    activeLeafId: sharedPrompt.id,
+  });
   await until(
     'forked answer',
     () =>
@@ -443,13 +452,13 @@ async function testTwoClientBranchDeleteRefusal(roomWsUrl: string) {
   }
 
   // Park the room head on the shared branch; the fork becomes deletable from Alice's view.
-  alice.ws.send(JSON.stringify({ type: 'SET_ACTIVE_LEAF', leafId: sharedAnswer.id }));
+  alice.send({ type: 'SET_ACTIVE_LEAF', leafId: sharedAnswer.id });
   await until(
     'head on the shared branch',
     () => alice.state.config?.activeLeafId === sharedAnswer.id
   );
 
-  bob.ws.send(JSON.stringify({ type: 'SET_VIEWED_LEAF', leafId: forkedAnswer.id }));
+  bob.send({ type: 'SET_VIEWED_LEAF', leafId: forkedAnswer.id });
   await until(
     'Bob on the forked branch',
     () =>
@@ -458,9 +467,10 @@ async function testTwoClientBranchDeleteRefusal(roomWsUrl: string) {
       )
   );
 
-  alice.ws.send(JSON.stringify({ type: 'DELETE_BRANCH', leafId: forkedAnswer.id }));
+  alice.clearRefusals();
+  alice.send({ type: 'DELETE_BRANCH', leafId: forkedAnswer.id });
   await until('refusal that names Bob', () => alice.state.refusals.length > 0);
-  const refusal = alice.state.refusals[0];
+  const refusal = alice.state.refusals[alice.state.refusals.length - 1];
   if (!refusal.includes('Bob is viewing that branch')) {
     throw new Error(`Branch refusal did not name the viewer: ${refusal}`);
   }
@@ -469,13 +479,13 @@ async function testTwoClientBranchDeleteRefusal(roomWsUrl: string) {
   }
   console.log('✅ Two clients: deleting a branch a teammate is viewing is refused by name');
 
-  bob.ws.send(JSON.stringify({ type: 'SET_VIEWED_LEAF', leafId: null }));
+  bob.send({ type: 'SET_VIEWED_LEAF', leafId: null });
   await until(
     'Bob left the branch',
     () => !alice.state.participants.find((p) => p.clientId === 'two_b')?.viewedLeafId
   );
 
-  alice.ws.send(JSON.stringify({ type: 'DELETE_BRANCH', leafId: forkedAnswer.id }));
+  alice.send({ type: 'DELETE_BRANCH', leafId: forkedAnswer.id });
   await until(
     'branch deleted after the viewer left',
     () => !alice.state.messages.some((m) => m.id === forkedPrompt.id)
