@@ -42,6 +42,8 @@ function resolveBranchTip(messages: MessageNode[], id: string): string | null {
 
 export class RoomManager {
   private rooms: Map<string, ActiveRoom> = new Map();
+  /** Avoid spamming the same save-failure notice on every mutation. */
+  private saveFailureNotified = new Set<string>();
 
   public getOrCreateRoom(roomId: string): ActiveRoom {
     let room = this.rooms.get(roomId);
@@ -91,6 +93,16 @@ export class RoomManager {
       generatingModel: room.generatingModel,
     };
     this.sendToClient(connectedClient.ws, stateMsg);
+
+    // A room that started fresh after an unreadable save, or whose saves are paused,
+    // must not look normal to the people joining it.
+    const recoveryNotice = persistence.getRecoveryNotice(roomId);
+    if (recoveryNotice) {
+      this.sendToClient(connectedClient.ws, {
+        type: 'DELETE_REFUSED',
+        reason: recoveryNotice,
+      });
+    }
 
     // Broadcast updated participant list to everyone in the room
     this.broadcastParticipants(roomId);
@@ -547,12 +559,24 @@ export class RoomManager {
   public persistRoom(roomId: string): void {
     const room = this.rooms.get(roomId);
     if (!room) return;
-    persistence.saveRoom(
+    const saved = persistence.saveRoom(
       room.id,
       room.config,
       room.messages,
       room.marginComments
     );
+    if (!saved) {
+      if (!this.saveFailureNotified.has(roomId)) {
+        this.saveFailureNotified.add(roomId);
+        this.broadcastToRoom(roomId, {
+          type: 'DELETE_REFUSED',
+          reason:
+            'Changes to this room cannot be saved. Its previous file is the only copy; stop the server and recover it in data/rooms.',
+        });
+      }
+    } else {
+      this.saveFailureNotified.delete(roomId);
+    }
   }
 }
 

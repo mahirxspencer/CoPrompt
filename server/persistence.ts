@@ -14,6 +14,12 @@ if (!fs.existsSync(DATA_DIR)) {
 export class Persistence {
   /** Unreadable files we could not move aside; never overwrite the only copy. */
   private protectedRooms = new Set<string>();
+  /** One recovery message per room, shown when a client joins. */
+  private recoveryNotices = new Map<string, string>();
+
+  public getRecoveryNotice(roomId: string): string | undefined {
+    return this.recoveryNotices.get(roomId);
+  }
 
   private getFilePath(roomId: string): string {
     // Canonical room IDs keep their readable filename. Everything else is hashed:
@@ -97,10 +103,18 @@ export class Persistence {
           const backupPath = `${sourcePath}.corrupt-${Date.now()}`;
           fs.renameSync(sourcePath, backupPath);
           console.error(`[Persistence] Preserved the unreadable room at ${backupPath}`);
+          this.recoveryNotices.set(
+            roomId,
+            `This room's saved file could not be read. A backup was preserved as ${path.basename(backupPath)}; the room started fresh.`
+          );
         } catch (backupErr) {
           // Do not hand back a writable room that would replace the only copy. Saves
           // for this room are refused until the file is recovered or the process restarts.
           this.protectedRooms.add(filePath);
+          this.recoveryNotices.set(
+            roomId,
+            'This room\'s saved file is unreadable and could not be backed up. Saving is paused to protect the only copy; stop the server and recover the file in data/rooms.'
+          );
           console.error(
             `[Persistence] Could not preserve the unreadable room; refusing to overwrite ${filePath}:`,
             backupErr
@@ -124,13 +138,13 @@ export class Persistence {
     messages: MessageNode[],
     marginComments: MarginComment[],
     systemPrompt?: string
-  ): void {
+  ): boolean {
     const filePath = this.getFilePath(roomId);
     if (this.protectedRooms.has(filePath)) {
       console.error(
         `[Persistence] Refusing to save room ${roomId}: its previous file is still the only copy.`
       );
-      return;
+      return false;
     }
     const data: RoomData = {
       id: roomId,
@@ -162,6 +176,7 @@ export class Persistence {
       } catch {
         // Directory fsync is unsupported on some platforms; the file itself is synced.
       }
+      return true;
     } catch (err) {
       try {
         if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
@@ -169,6 +184,7 @@ export class Persistence {
         // best-effort cleanup; the old room is still intact
       }
       console.error(`[Persistence] Failed to save room ${roomId}:`, err);
+      return false;
     }
   }
 }
