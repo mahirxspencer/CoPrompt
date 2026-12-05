@@ -1051,6 +1051,149 @@ async function testReloadedSocketTakesOver(roomWsUrl: string) {
   console.log('✅ A socket that joins a new room leaves no ghost participant behind');
 }
 
+// 18. A reconnecting viewer keeps its branch protected
+async function testReconnectKeepsViewedBranch(roomWsUrl: string) {
+  console.log('\n--- 18. Testing a Reconnecting Viewer Keeps Branch Protection ---');
+  const roomId = 'test-reconnect-viewer-' + Date.now();
+
+  const alice = await openRoomClient(roomWsUrl, roomId, {
+    clientId: 'reconnect_a',
+    name: 'Alice',
+    color: '#3b82f6',
+  });
+
+  alice.send({ type: 'RUN_PROMPT', promptText: 'Shared prompt', activeLeafId: null });
+  await until('shared answer', () => {
+    const reply = alice.state.messages.find((m) => m.role === 'assistant');
+    return (
+      !alice.state.isGenerating &&
+      alice.state.messages.length === 2 &&
+      Boolean(reply) &&
+      alice.isCleanReply(reply!)
+    );
+  });
+  const sharedPrompt = alice.state.messages.find((m) => m.role === 'user');
+  const sharedAnswer = alice.state.messages.find((m) => m.role === 'assistant');
+  if (!sharedPrompt || !sharedAnswer) throw new Error('Shared turn was not created');
+
+  alice.send({
+    type: 'RUN_PROMPT',
+    promptText: 'Forked prompt',
+    activeLeafId: sharedPrompt.id,
+  });
+  await until(
+    'forked answer',
+    () =>
+      !alice.state.isGenerating &&
+      alice.state.messages.length === 4 &&
+      alice.state.messages.filter(alice.isCleanReply).length === 2
+  );
+  const forkedPrompt = alice.state.messages.find((m) => m.content === 'Forked prompt');
+  const forkedAnswer = alice.state.messages.find(
+    (m) => m.role === 'assistant' && m.parentId === forkedPrompt?.id
+  );
+  if (!forkedPrompt || !forkedAnswer) throw new Error('Forked turn was not created');
+
+  alice.send({ type: 'SET_ACTIVE_LEAF', leafId: sharedAnswer.id });
+  await until(
+    'head on the shared branch',
+    () => alice.state.config?.activeLeafId === sharedAnswer.id
+  );
+
+  const bobParticipant: Participant = {
+    clientId: 'reconnect_b',
+    name: 'Bob',
+    color: '#10b981',
+  };
+  const globalObj = globalThis as unknown as { WebSocket?: unknown };
+  const originalWebSocket = globalObj.WebSocket;
+  globalObj.WebSocket = WebSocket;
+
+  let bobApi: ReturnType<typeof useCoPromptRoom> | null = null;
+  let renderer: ReturnType<typeof TestRenderer.create> | null = null;
+
+  function Bob({ who }: { who: Participant }) {
+    const room = useCoPromptRoom(roomId, who, { wsUrl: roomWsUrl });
+    bobApi = room;
+    return null;
+  }
+
+  async function settle(label: string, check: () => boolean) {
+    const started = Date.now();
+    while (Date.now() - started < 15000) {
+      if (check()) return;
+      await act(async () => {
+        await sleep(50);
+      });
+    }
+    throw new Error(`Timed out waiting for ${label}`);
+  }
+
+  try {
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(Bob, { who: bobParticipant }));
+    });
+    await settle(
+      'Bob to receive the room',
+      () => Boolean(bobApi?.connected) && bobApi!.messages.length === 4
+    );
+    await settle(
+      'Bob to appear in Alice\'s room',
+      () =>
+        alice.state.participants.some((p) => p.clientId === bobParticipant.clientId)
+    );
+
+    await act(async () => {
+      bobApi!.setViewedLeaf(forkedAnswer.id);
+    });
+    await until(
+      'Alice to see Bob viewing the fork',
+      () =>
+        alice.state.participants.some(
+          (p) => p.clientId === bobParticipant.clientId && p.viewedLeafId === forkedAnswer.id
+        )
+    );
+
+    // A name change re-runs the hook's effect, giving Bob a new socket with the same
+    // clientId. The new participant starts with no viewedLeafId on the server.
+    const reconnected: Participant = { ...bobParticipant, name: 'Bob Reconnected' };
+    await act(async () => {
+      renderer!.update(React.createElement(Bob, { who: reconnected }));
+    });
+    await settle(
+      'the reconnected viewer to be restored',
+      () =>
+        alice.state.participants.some(
+          (p) =>
+            p.clientId === bobParticipant.clientId &&
+            p.name === 'Bob Reconnected' &&
+            p.viewedLeafId === forkedAnswer.id
+        )
+    );
+
+    alice.clearRefusals();
+    alice.send({ type: 'DELETE_BRANCH', leafId: forkedAnswer.id });
+    await until('refusal after the reconnect', () => alice.state.refusals.length > 0);
+    const refusal = alice.state.refusals[alice.state.refusals.length - 1];
+    if (!refusal.includes('Bob Reconnected is viewing that branch')) {
+      throw new Error(`Reconnected viewer was not protected: ${refusal}`);
+    }
+    if (!alice.state.messages.some((m) => m.id === forkedAnswer.id)) {
+      throw new Error('The reconnected viewer\'s branch was deleted');
+    }
+
+    console.log('✅ A reconnecting viewer re-announces the branch and still blocks deletion');
+  } finally {
+    if (renderer) {
+      await act(async () => {
+        renderer!.unmount();
+      });
+    }
+    alice.ws.close();
+    globalObj.WebSocket = originalWebSocket;
+  }
+}
+
 // 16. Test the socket client's stream-error handling without a socket
 function testSocketClientStreamErrors() {
   console.log('\n--- 16. Testing Socket Client Stream Errors ---');
@@ -1154,6 +1297,7 @@ async function main() {
     await testNoticeReachesTheBanner(roomWsUrl);
     testSocketClientStreamErrors();
     await testReloadedSocketTakesOver(roomWsUrl);
+    await testReconnectKeepsViewedBranch(roomWsUrl);
   } catch (err) {
     testError = err;
   } finally {

@@ -95,6 +95,9 @@ export function useCoPromptRoom(
 
   const wsRef = useRef<WebSocket | null>(null);
   const reconnectTimeoutRef = useRef<NodeJS.Timeout | null>(null);
+  // A fresh socket starts unknown to the server, including which branch this client
+  // is viewing. The first ROOM_STATE on each connection re-announces that view.
+  const needsViewSyncRef = useRef(false);
   const wsUrlOverride = options.wsUrl;
 
   const sendWs = useCallback((msg: WsClientMessage) => {
@@ -121,6 +124,7 @@ export function useCoPromptRoom(
       ws.onopen = () => {
         if (!isSubscribed) return;
         setConnected(true);
+        needsViewSyncRef.current = true;
         ws.send(
           JSON.stringify({
             type: 'JOIN_ROOM',
@@ -164,12 +168,22 @@ export function useCoPromptRoom(
 
           const ids = new Set(msg.messages.map((m) => m.id));
           const viewed = viewedLeafRef.current;
+          const isNewConnection = needsViewSyncRef.current;
+          needsViewSyncRef.current = false;
           if (isFollowingRef.current) {
             setViewedLeafIdState(msg.config.activeLeafId);
+            // A reconnect replaces the server-side participant, which loses its view.
+            // Re-announce the head this client follows so deletion guards stay accurate.
+            if (isNewConnection && msg.config.activeLeafId) {
+              sendWs({ type: 'SET_VIEWED_LEAF', leafId: msg.config.activeLeafId });
+            }
           } else if (viewed && !ids.has(viewed)) {
             // The branch this client was inspecting was deleted; follow the room head.
             setIsFollowingShared(true);
             setViewedLeafIdState(msg.config.activeLeafId);
+          } else if (viewed && isNewConnection) {
+            // The branch still exists; restore the viewer presence the new socket lost.
+            sendWs({ type: 'SET_VIEWED_LEAF', leafId: viewed });
           }
           break;
         }
@@ -178,6 +192,14 @@ export function useCoPromptRoom(
           setConfig(msg.config);
           if (isFollowingRef.current) {
             setViewedLeafIdState(msg.config.activeLeafId);
+            // Followers move with the shared head. Recording the new view keeps an old
+            // branch from looking watched and blocking a later delete.
+            if (
+              msg.config.activeLeafId &&
+              msg.config.activeLeafId !== viewedLeafRef.current
+            ) {
+              sendWs({ type: 'SET_VIEWED_LEAF', leafId: msg.config.activeLeafId });
+            }
           }
           break;
 
