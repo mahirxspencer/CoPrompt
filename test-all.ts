@@ -629,11 +629,14 @@ async function testNoticeReachesTheBanner(roomWsUrl: string) {
   const globalObj = globalThis as unknown as {
     WebSocket?: unknown;
     IS_REACT_ACT_ENVIRONMENT?: boolean;
+    confirm?: (message?: string) => boolean;
   };
   const originalWebSocket = globalObj.WebSocket;
   const originalActFlag = globalObj.IS_REACT_ACT_ENVIRONMENT;
+  const originalConfirm = globalObj.confirm;
   globalObj.WebSocket = WebSocket;
   globalObj.IS_REACT_ACT_ENVIRONMENT = true;
+  globalObj.confirm = () => true;
 
   const participant: Participant = {
     clientId: 'notice_client',
@@ -727,17 +730,64 @@ async function testNoticeReachesTheBanner(roomWsUrl: string) {
       () => builder.state.config?.activeLeafId === sharedAnswer.id
     );
 
-    builder.send({ type: 'SET_VIEWED_LEAF', leafId: forkedAnswer.id });
+    // Delete the first fork through the real Workspace control while no one holds it.
+    await flushUntil('branch delete control', () =>
+      renderer!.root
+        .findAllByType('button')
+        .some((b) => (b.props.title || '').startsWith('Delete Branch #'))
+    );
+    const branchTrash = renderer!.root
+      .findAllByType('button')
+      .find((b) => (b.props.title || '').startsWith('Delete Branch #'))!;
+    await act(async () => {
+      branchTrash.props.onClick();
+    });
     await until(
-      'builder viewing the fork',
+      'fork deleted through the Workspace control',
+      () => !builder.state.messages.some((m) => m.id === forkedPrompt.id)
+    );
+    if (builder.state.messages.length !== 2) {
+      throw new Error('The Workspace branch delete left the wrong messages');
+    }
+    if (builder.state.config?.activeLeafId !== sharedAnswer.id) {
+      throw new Error('The Workspace branch delete moved the head');
+    }
+
+    // Build a second fork and have Bob hold it, so only the server can answer a delete.
+    builder.send({
+      type: 'RUN_PROMPT',
+      promptText: 'Forked notice prompt',
+      activeLeafId: sharedPrompt.id,
+    });
+    await until(
+      'second fork',
+      () =>
+        !builder.state.isGenerating &&
+        builder.state.messages.length === 4 &&
+        builder.state.messages.filter(builder.isCleanReply).length === 2
+    );
+    const heldPrompt = builder.state.messages.find((m) => m.content === 'Forked notice prompt');
+    const heldAnswer = builder.state.messages.find(
+      (m) => m.role === 'assistant' && m.parentId === heldPrompt?.id
+    );
+    if (!heldPrompt || !heldAnswer) throw new Error('The held fork was not created');
+
+    builder.send({ type: 'SET_ACTIVE_LEAF', leafId: sharedAnswer.id });
+    await until(
+      'room head back on the shared turn',
+      () => builder.state.config?.activeLeafId === sharedAnswer.id
+    );
+    builder.send({ type: 'SET_VIEWED_LEAF', leafId: heldAnswer.id });
+    await until(
+      'builder viewing the held fork',
       () =>
         builder.state.participants.some(
-          (p) => p.clientId === 'notice_builder' && p.viewedLeafId === forkedAnswer.id
+          (p) => p.clientId === 'notice_builder' && p.viewedLeafId === heldAnswer.id
         )
     );
 
     await act(async () => {
-      roomApi!.deleteBranch(forkedAnswer.id);
+      roomApi!.deleteBranch(heldAnswer.id);
     });
     await flushUntil('refusal banner', () => bannerNotice() === 'Bob is viewing that branch.');
     if (!JSON.stringify(renderer!.toJSON()).includes('Bob is viewing that branch.')) {
@@ -753,7 +803,7 @@ async function testNoticeReachesTheBanner(roomWsUrl: string) {
     }
 
     await act(async () => {
-      roomApi!.deleteBranch(forkedAnswer.id);
+      roomApi!.deleteBranch(heldAnswer.id);
     });
     await flushUntil(
       'second refusal banner',
@@ -773,7 +823,7 @@ async function testNoticeReachesTheBanner(roomWsUrl: string) {
       }
     }
     if (!cleared) throw new Error('The notice did not clear itself after its lifetime');
-    if (!builder.state.messages.some((m) => m.id === forkedPrompt.id)) {
+    if (!builder.state.messages.some((m) => m.id === heldPrompt.id)) {
       throw new Error(
         `The refused branch was deleted despite the viewer: ${JSON.stringify({
           secondNotice,
@@ -786,6 +836,9 @@ async function testNoticeReachesTheBanner(roomWsUrl: string) {
           })),
         })}`
       );
+    }
+    if (builder.state.config?.activeLeafId !== sharedAnswer.id) {
+      throw new Error('The refused branch moved the room head');
     }
 
     console.log('✅ A real refusal reaches the mounted banner, Dismiss clears it, and it times out');
@@ -800,6 +853,7 @@ async function testNoticeReachesTheBanner(roomWsUrl: string) {
       builder.ws.close();
       globalObj.WebSocket = originalWebSocket;
       globalObj.IS_REACT_ACT_ENVIRONMENT = originalActFlag;
+      globalObj.confirm = originalConfirm;
     }
   }
 }
