@@ -60,8 +60,28 @@ export class Persistence {
         const raw = fs.readFileSync(sourcePath, 'utf-8');
         const data = JSON.parse(raw);
         if (data.id !== roomId) {
-          // A new hashed path is collision-free, so a mismatch here means the file was
-          // hand-edited or swapped; do not expose another room's content.
+          // A case-insensitive filesystem can make rooma resolve to RoomA.json. The
+          // file itself says it belongs to another room, so preserve it before a new
+          // save can replace it; never expose the other room's content.
+          try {
+            const foreignPath = `${sourcePath}.foreign-${Date.now()}`;
+            fs.renameSync(sourcePath, foreignPath);
+            this.recoveryNotices.set(
+              roomId,
+              `Another room's saved file occupied this room's name. It was preserved as ${path.basename(foreignPath)}; this room started fresh.`
+            );
+            console.error(`[Persistence] Preserved a file for another room at ${foreignPath}`);
+          } catch (foreignErr) {
+            this.protectedRooms.add(filePath);
+            this.recoveryNotices.set(
+              roomId,
+              'A saved file belongs to another room and could not be moved aside. Saving is paused to protect it; stop the server and recover the file in data/rooms.'
+            );
+            console.error(
+              `[Persistence] Could not preserve a foreign room file at ${sourcePath}:`,
+              foreignErr
+            );
+          }
           return {
             id: roomId,
             config: { ...DEFAULT_CONFIG },

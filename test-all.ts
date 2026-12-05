@@ -1896,6 +1896,34 @@ async function testYjsPersistenceRoundTrip() {
   slashRestored.destroy();
   spaceRestored.destroy();
   console.log('✅ Distinct room IDs keep separate Yjs documents');
+
+  // A corrupt Yjs document is preserved, not silently replaced by the next write.
+  const corruptDocName = `coprompt-room-corrupt-${Date.now()}`;
+  const corruptDocPath = path.join(DATA_YDOCS_DIR, `${corruptDocName}.bin`);
+  fs.writeFileSync(corruptDocPath, Buffer.from([0xff, 0xff, 0xff, 0xff]));
+  const corruptDoc = new Y.Doc();
+  yjsPersistence.bindState(corruptDocName, corruptDoc);
+  const corruptDocBackups = fs
+    .readdirSync(DATA_YDOCS_DIR)
+    .filter((file) => file.startsWith(`${corruptDocName}.bin.corrupt-`));
+  if (corruptDocBackups.length !== 1) {
+    throw new Error(`Corrupt Yjs doc was not preserved exactly once: ${corruptDocBackups.length}`);
+  }
+  corruptDoc.getText('systemPrompt').insert(0, 'recovered prompt');
+  yjsPersistence.flushAll();
+  if (!fs.existsSync(corruptDocPath)) {
+    throw new Error('A fresh Yjs doc was not written after its corrupt predecessor was preserved');
+  }
+  const corruptRestored = new Y.Doc();
+  yjsPersistence.bindState(corruptDocName, corruptRestored);
+  if (corruptRestored.getText('systemPrompt').toString() !== 'recovered prompt') {
+    throw new Error('The recovered Yjs doc did not persist');
+  }
+  fs.unlinkSync(path.join(DATA_YDOCS_DIR, corruptDocBackups[0]));
+  if (fs.existsSync(corruptDocPath)) fs.unlinkSync(corruptDocPath);
+  corruptDoc.destroy();
+  corruptRestored.destroy();
+  console.log('✅ A corrupt Yjs document is preserved before a fresh one is written');
 }
 
 // 7. Test interrupted-stream recovery, in-place retry, and room-file safety
@@ -2043,6 +2071,25 @@ async function testInterruptedStreamRecovery() {
   if (!sentNotices.some((notice) => notice.includes('cannot be saved'))) {
     throw new Error('A failed save did not notify the room');
   }
+
+  // A client joining after the failure (and after any banner was dismissed) must see
+  // that saving is still paused, not a normal room.
+  const laterNotices: string[] = [];
+  const laterWs = {
+    readyState: 1,
+    send: (raw: string) => {
+      const message = JSON.parse(raw.toString());
+      if (message.type === 'DELETE_REFUSED') laterNotices.push(message.reason);
+    },
+  } as unknown as WebSocket;
+  roomManager.joinRoom(noticeRoomId, {
+    ws: laterWs,
+    participant: { clientId: 'notice_latecomer', name: 'Latecomer', color: '#f59e0b' },
+    roomId: noticeRoomId,
+  });
+  if (!laterNotices.some((notice) => notice.includes('cannot be saved'))) {
+    throw new Error('A later joiner was not told that saving is paused');
+  }
   for (const file of fs.readdirSync(DATA_ROOMS_DIR)) {
     if (!noticeFilesBefore.has(file)) fs.unlinkSync(path.join(DATA_ROOMS_DIR, file));
   }
@@ -2139,8 +2186,45 @@ async function testInterruptedStreamRecovery() {
     if (!legacyBefore.has(file)) fs.unlinkSync(path.join(DATA_ROOMS_DIR, file));
   }
   console.log('✅ Failed saves keep the old room, and unreadable rooms are preserved');
+
+  // A file whose stored id names another room must be moved aside, never overwritten.
+  const foreignId = 'test-foreign-' + Date.now();
+  const foreignPath = path.join(DATA_ROOMS_DIR, `${foreignId}.json`);
+  fs.writeFileSync(
+    foreignPath,
+    JSON.stringify({
+      id: foreignId.toUpperCase(),
+      config: DEFAULT_CONFIG,
+      messages: [{ ...oldMessage, id: 'msg_foreign', content: 'belongs elsewhere' }],
+      marginComments: [],
+    }),
+    'utf-8'
+  );
+  const foreignRead = persistence.loadRoom(foreignId);
+  if (foreignRead.messages.length !== 0) {
+    throw new Error('A room exposed a file whose stored id belongs elsewhere');
+  }
+  const foreignBackups = fs
+    .readdirSync(DATA_ROOMS_DIR)
+    .filter((file) => file.startsWith(`${foreignId}.json.foreign-`));
+  if (foreignBackups.length !== 1) {
+    throw new Error(`Foreign room file was not preserved exactly once: ${foreignBackups.length}`);
+  }
+  persistence.saveRoom(
+    foreignId,
+    { ...DEFAULT_CONFIG },
+    [{ ...oldMessage, id: 'msg_foreign_fresh', content: 'fresh after foreign' }],
+    []
+  );
+  if (persistence.loadRoom(foreignId).messages[0]?.content !== 'fresh after foreign') {
+    throw new Error('A foreign room file blocked the fresh room from saving');
+  }
+  fs.unlinkSync(path.join(DATA_ROOMS_DIR, foreignBackups[0]));
+  if (fs.existsSync(foreignPath)) fs.unlinkSync(foreignPath);
+
   console.log('✅ Distinct room IDs resolve to distinct room files');
   console.log('✅ Legacy room files are read only when their stored id matches');
+  console.log('✅ A file for another room is preserved before this room writes');
 
   // A room persisted mid-stream must not restore a message stuck in streaming state
   const interruptedRoomId = 'test-interrupt-' + Date.now();
