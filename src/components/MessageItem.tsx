@@ -11,13 +11,12 @@ import {
   Bot,
   EyeOff,
   Sparkles,
-  RotateCcw,
-  Trash2,
-  Scissors
+  RotateCcw
 } from 'lucide-react';
 import { MessageNode, MarginComment, Participant, LlmProvider, DeleteMode } from '@/types/room';
 import { MarginComments } from './MarginComments';
 import { CodeBlock } from './CodeBlock';
+import { DeleteControls } from './DeleteControls';
 import { estimateCostUsd, formatTokens, formatUsd } from '@/lib/pricing';
 import { isModelBlockedForProvider, providerLabel } from '@/lib/providers';
 
@@ -67,26 +66,6 @@ export function MessageItem({
   const isWhisper = message.role === 'whisper';
   const isAssistant = message.role === 'assistant';
   const authorLabel = message.authorName || 'Teammate';
-
-  // Deletion prunes downward, so say up front how much of the branch goes with it.
-  const removedAfter = Math.max(0, subtreeSize - 1);
-  const deleteLabel = isWhisper ? 'whisper' : message.role === 'user' ? 'turn' : 'reply';
-  const deleteConfirm = isWhisper
-    ? 'Delete this whisper? This cannot be undone.'
-    : removedAfter > 0
-    ? `Delete this ${deleteLabel} and the ${removedAfter} message${removedAfter === 1 ? '' : 's'} after it? This cannot be undone.`
-    : `Delete this ${deleteLabel}? This cannot be undone.`;
-  // Spliced children land on the parent; a root has none, so they become the new start.
-  const spliceTarget = message.parentId
-    ? removedAfter === 1
-      ? 'attaches to the message above it'
-      : 'attach to the message above it'
-    : removedAfter === 1
-    ? 'becomes the start of this conversation'
-    : 'become the start of this conversation';
-  const removeOnlyConfirm = `Remove only this ${deleteLabel}? The ${removedAfter} message${
-    removedAfter === 1 ? ' stays' : 's stay'
-  } and ${spliceTarget}. Comments on this ${deleteLabel} are deleted.`;
 
   return (
     <div
@@ -194,35 +173,12 @@ export function MessageItem({
             <span className="hidden sm:inline">Comment</span>
           </button>
 
-          {removedAfter > 0 && (
-            <button
-              onClick={() => {
-                if (confirm(removeOnlyConfirm)) onDeleteMessage(message.id, 'node');
-              }}
-              className="flex items-center gap-1 rounded-md px-2 py-1 text-[11px] text-gray-400 hover:bg-dark-700 hover:text-amber-300 transition"
-              title={`Remove only this ${deleteLabel} and keep the ${removedAfter} message${
-                removedAfter === 1 ? '' : 's'
-              } below it`}
-            >
-              <Scissors className="h-3 w-3" />
-              <span className="hidden sm:inline">Only</span>
-            </button>
-          )}
-
-          <button
-            onClick={() => {
-              if (confirm(deleteConfirm)) onDeleteMessage(message.id);
-            }}
-            className="flex items-center gap-1 rounded-md px-2 py-1 text-[11px] text-gray-400 hover:bg-dark-700 hover:text-red-300 transition"
-            title={
-              isWhisper
-                ? 'Delete this whisper'
-                : 'Delete this message and everything after it in this branch'
-            }
-          >
-            <Trash2 className="h-3 w-3" />
-            <span className="hidden sm:inline">Delete</span>
-          </button>
+          <DeleteControls
+            kind={isWhisper ? 'whisper' : message.role === 'user' ? 'turn' : 'reply'}
+            subtreeSize={subtreeSize}
+            parentId={message.parentId}
+            onDelete={(mode) => onDeleteMessage(message.id, mode)}
+          />
         </div>
       </div>
 

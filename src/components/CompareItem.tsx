@@ -11,9 +11,7 @@ import {
   Sparkles,
   GitFork,
   CheckCircle2,
-  RotateCcw,
-  Scissors,
-  Trash2
+  RotateCcw
 } from 'lucide-react';
 import {
   MessageNode,
@@ -24,6 +22,7 @@ import {
 } from '@/types/room';
 import { MarginComments } from './MarginComments';
 import { CodeBlock } from './CodeBlock';
+import { DeleteControls } from './DeleteControls';
 import { estimateCostUsd, formatTokens, formatUsd } from '@/lib/pricing';
 import { isModelBlockedForProvider, providerLabel } from '@/lib/providers';
 
@@ -95,17 +94,6 @@ export function CompareItem({
           const isYourView = !isPicked && !isRoomHead && viewLeafId === msg.id;
           const retryBlocked = isModelBlockedForProvider(msg.modelId, keyProvider);
           const comments = marginComments.filter((c) => c.messageId === msg.id);
-          const subtreeSize = subtreeSizes?.[msg.id] ?? 1;
-          const removedAfter = Math.max(0, subtreeSize - 1);
-          const deleteConfirm =
-            removedAfter > 0
-              ? `Delete this response and the ${removedAfter} message${
-                  removedAfter === 1 ? '' : 's'
-                } after it? The other model's response stays. This cannot be undone.`
-              : `Delete this response? The other model's response stays. This cannot be undone.`;
-          const removeOnlyConfirm = `Remove only this response? The ${removedAfter} message${
-            removedAfter === 1 ? ' stays and attaches' : 's stay and attach'
-          } to the prompt above it. This cannot be undone.`;
 
           return (
             <div
@@ -256,30 +244,15 @@ export function CompareItem({
                     <GitFork className="h-3 w-3" />
                     <span>Fork</span>
                   </button>
-                  {removedAfter > 0 && (
-                    <button
-                      onClick={() => {
-                        if (confirm(removeOnlyConfirm)) onDeleteMessage(msg.id, 'node');
-                      }}
-                      className="flex items-center gap-1 rounded-md px-2 py-1 text-[11px] text-gray-400 hover:bg-dark-750 hover:text-amber-300 transition"
-                      aria-label="Remove only this response"
-                      title={`Remove only this response and keep the ${removedAfter} message${
-                        removedAfter === 1 ? '' : 's'
-                      } below it`}
-                    >
-                      <Scissors className="h-3 w-3" />
-                    </button>
-                  )}
-                  <button
-                    onClick={() => {
-                      if (confirm(deleteConfirm)) onDeleteMessage(msg.id);
-                    }}
-                    className="flex items-center gap-1 rounded-md px-2 py-1 text-[11px] text-gray-400 hover:bg-dark-750 hover:text-red-300 transition"
-                    aria-label="Delete this response"
-                    title="Delete this response and everything after it in its branch"
-                  >
-                    <Trash2 className="h-3 w-3" />
-                  </button>
+                  <DeleteControls
+                    kind="response"
+                    subtreeSize={subtreeSizes?.[msg.id] ?? 1}
+                    parentId={msg.parentId}
+                    onDelete={(mode) => onDeleteMessage(msg.id, mode)}
+                    compact
+                    note="The other model's response stays."
+                    parentNoun="prompt"
+                  />
                 </div>
               </div>
 
