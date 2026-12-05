@@ -119,10 +119,8 @@ interface RoomClientState {
   erroredMessages: Set<string>;
 }
 
-/** One socket test client: joins a room and keeps the streamed state it needs for assertions. */
-async function openRoomClient(roomWsUrl: string, roomId: string, participant: Participant) {
-  const ws = new WebSocket(roomWsUrl);
-  const state: RoomClientState = {
+function createRoomClientState(): RoomClientState {
+  return {
     messages: [],
     config: null,
     participants: [],
@@ -130,78 +128,103 @@ async function openRoomClient(roomWsUrl: string, roomId: string, participant: Pa
     isGenerating: false,
     erroredMessages: new Set<string>(),
   };
+}
+
+/** Applies one server message; split out so stream handling can be tested without a socket. */
+function applyRoomClientMessage(state: RoomClientState, data: any): void {
+  switch (data.type) {
+    case 'ROOM_STATE':
+      state.messages = data.messages;
+      state.config = data.config;
+      state.participants = data.participants;
+      state.isGenerating = data.isGenerating;
+      break;
+    case 'CONFIG_UPDATED':
+      state.config = data.config;
+      break;
+    case 'PARTICIPANTS_UPDATED':
+      state.participants = data.participants;
+      break;
+    case 'MESSAGE_ADDED':
+      if (!state.messages.some((m) => m.id === data.message.id)) {
+        state.messages = [...state.messages, data.message];
+      }
+      break;
+    case 'MESSAGE_RESET':
+      state.erroredMessages.delete(data.message.id);
+      if (!state.messages.some((m) => m.id === data.message.id)) {
+        state.messages = [...state.messages, data.message];
+      } else {
+        state.messages = state.messages.map((m) =>
+          m.id === data.message.id ? data.message : m
+        );
+      }
+      break;
+    case 'STREAM_START':
+      if (data.messageId) state.erroredMessages.delete(data.messageId);
+      break;
+    case 'STREAM_CHUNK':
+      state.messages = state.messages.map((m) =>
+        m.id === data.messageId ? { ...m, content: m.content + data.chunk } : m
+      );
+      break;
+    case 'STREAM_END':
+      if (data.messageId) state.erroredMessages.delete(data.messageId);
+      state.messages = state.messages.map((m) =>
+        m.id === data.messageId
+          ? {
+              ...m,
+              content: data.fullContent,
+              isStreaming: false,
+              usage: data.usage ?? m.usage,
+              isDemo: data.isDemo ?? m.isDemo,
+            }
+          : m
+      );
+      break;
+    case 'STREAM_ERROR': {
+      // An error without an id still leaves every assistant reply in doubt.
+      const errorIds: string[] = data.messageId
+        ? [data.messageId]
+        : state.messages.filter((m) => m.role === 'assistant').map((m) => m.id);
+      for (const id of errorIds) state.erroredMessages.add(id);
+      state.messages = state.messages.map((m) =>
+        errorIds.includes(m.id)
+          ? {
+              ...m,
+              content: m.content ? `${m.content}\n\n⚠️ ${data.error}` : `⚠️ ${data.error}`,
+              isStreaming: false,
+            }
+          : m
+      );
+      break;
+    }
+    case 'GENERATION_STATUS':
+      state.isGenerating = data.isGenerating;
+      break;
+    case 'DELETE_REFUSED':
+      state.refusals.push(data.reason);
+      break;
+  }
+}
+
+// A failed stream can carry partial text and a trailing marker, so check both.
+function isCleanReplyMessage(state: RoomClientState, m: MessageNode): boolean {
+  return (
+    m.role === 'assistant' &&
+    m.content.length > 0 &&
+    !state.erroredMessages.has(m.id) &&
+    !m.content.includes('⚠️')
+  );
+}
+
+/** One socket test client: joins a room and keeps the streamed state it needs for assertions. */
+async function openRoomClient(roomWsUrl: string, roomId: string, participant: Participant) {
+  const ws = new WebSocket(roomWsUrl);
+  const state = createRoomClientState();
 
   ws.on('message', (raw) => {
-    const data = JSON.parse(raw.toString());
-    switch (data.type) {
-      case 'ROOM_STATE':
-        state.messages = data.messages;
-        state.config = data.config;
-        state.participants = data.participants;
-        state.isGenerating = data.isGenerating;
-        break;
-      case 'CONFIG_UPDATED':
-        state.config = data.config;
-        break;
-      case 'PARTICIPANTS_UPDATED':
-        state.participants = data.participants;
-        break;
-      case 'MESSAGE_ADDED':
-        if (!state.messages.some((m) => m.id === data.message.id)) {
-          state.messages = [...state.messages, data.message];
-        }
-        break;
-      case 'MESSAGE_RESET':
-        state.erroredMessages.delete(data.message.id);
-        if (!state.messages.some((m) => m.id === data.message.id)) {
-          state.messages = [...state.messages, data.message];
-        } else {
-          state.messages = state.messages.map((m) =>
-            m.id === data.message.id ? data.message : m
-          );
-        }
-        break;
-      case 'STREAM_START':
-        state.erroredMessages.delete(data.messageId);
-        break;
-      case 'STREAM_CHUNK':
-        state.messages = state.messages.map((m) =>
-          m.id === data.messageId ? { ...m, content: m.content + data.chunk } : m
-        );
-        break;
-      case 'STREAM_END':
-        state.erroredMessages.delete(data.messageId);
-        state.messages = state.messages.map((m) =>
-          m.id === data.messageId
-            ? {
-                ...m,
-                content: data.fullContent,
-                isStreaming: false,
-                usage: data.usage ?? m.usage,
-                isDemo: data.isDemo ?? m.isDemo,
-              }
-            : m
-        );
-        break;
-      case 'STREAM_ERROR':
-        state.erroredMessages.add(data.messageId);
-        state.messages = state.messages.map((m) =>
-          m.id === data.messageId
-            ? {
-                ...m,
-                content: m.content ? `${m.content}\n\n⚠️ ${data.error}` : `⚠️ ${data.error}`,
-                isStreaming: false,
-              }
-            : m
-        );
-        break;
-      case 'GENERATION_STATUS':
-        state.isGenerating = data.isGenerating;
-        break;
-      case 'DELETE_REFUSED':
-        state.refusals.push(data.reason);
-        break;
-    }
+    applyRoomClientMessage(state, JSON.parse(raw.toString()));
   });
 
   await new Promise<void>((resolve, reject) => {
@@ -217,12 +240,7 @@ async function openRoomClient(roomWsUrl: string, roomId: string, participant: Pa
     state.refusals.length = 0;
   };
 
-  // A failed stream can carry partial text and a trailing marker, so check both.
-  const isCleanReply = (m: MessageNode) =>
-    m.role === 'assistant' &&
-    m.content.length > 0 &&
-    !state.erroredMessages.has(m.id) &&
-    !m.content.includes('⚠️');
+  const isCleanReply = (m: MessageNode) => isCleanReplyMessage(state, m);
 
   return { ws, state, send, clearRefusals, isCleanReply };
 }
@@ -722,6 +740,56 @@ async function testNoticeReachesTheBanner() {
   }
 }
 
+// 16. Test the socket client's stream-error handling without a socket
+function testSocketClientStreamErrors() {
+  console.log('\n--- 16. Testing Socket Client Stream Errors ---');
+
+  const state = createRoomClientState();
+  const reply: MessageNode = {
+    id: 'msg_stream_error_reply',
+    parentId: null,
+    role: 'assistant',
+    authorName: 'Model A',
+    content: '',
+    isStreaming: true,
+    createdAt: Date.now(),
+  };
+  applyRoomClientMessage(state, { type: 'MESSAGE_ADDED', message: reply });
+  applyRoomClientMessage(state, {
+    type: 'STREAM_CHUNK',
+    messageId: reply.id,
+    chunk: 'Partial text',
+  });
+
+  const partial = state.messages.find((m) => m.id === reply.id)!;
+  if (!isCleanReplyMessage(state, partial)) {
+    throw new Error('A streaming reply should be clean before it errors');
+  }
+
+  applyRoomClientMessage(state, {
+    type: 'STREAM_ERROR',
+    messageId: reply.id,
+    error: 'boom',
+  });
+  const failed = state.messages.find((m) => m.id === reply.id)!;
+  if (isCleanReplyMessage(state, failed)) {
+    throw new Error('A partial-then-error reply was treated as clean');
+  }
+  if (!failed.content.includes('⚠️')) {
+    throw new Error('The stream error was not appended to the reply');
+  }
+
+  const idless = createRoomClientState();
+  const idlessReply: MessageNode = { ...reply, id: 'msg_idless_error_reply' };
+  applyRoomClientMessage(idless, { type: 'MESSAGE_ADDED', message: idlessReply });
+  applyRoomClientMessage(idless, { type: 'STREAM_ERROR', error: 'boom' });
+  const idlessFailed = idless.messages.find((m) => m.id === idlessReply.id)!;
+  if (isCleanReplyMessage(idless, idlessFailed)) {
+    throw new Error('An error without a message id left the reply looking clean');
+  }
+  console.log('✅ Stream errors reject partial replies, with or without a message id');
+}
+
 async function main() {
   const TEST_PORT = await getAvailablePort();
   const roomWsUrl = `ws://localhost:${TEST_PORT}/ws`;
@@ -773,6 +841,7 @@ async function main() {
     await testTwoClientBranchDeleteRefusal(roomWsUrl);
     await testNoticeBannerAndDismissal();
     await testNoticeReachesTheBanner();
+    testSocketClientStreamErrors();
   } catch (err) {
     testError = err;
   } finally {
