@@ -148,8 +148,8 @@ export function MessageItem({
           </span>
         </div>
 
-        {/* Hover Action Bar */}
-        <div className="opacity-0 group-hover:opacity-100 flex items-center gap-1 transition-opacity">
+        {/* Hover Action Bar (also revealed for keyboard focus and on touch devices) */}
+        <div className="opacity-0 group-hover:opacity-100 focus-within:opacity-100 [@media(hover:none)]:opacity-100 flex items-center gap-1 transition-opacity">
           <button
             onClick={handleCopy}
             className="flex items-center gap-1 rounded-md px-2 py-1 text-[11px] text-gray-400 hover:bg-dark-700 hover:text-white transition"
