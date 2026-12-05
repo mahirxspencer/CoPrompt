@@ -13,7 +13,9 @@ import {
 import { buildDeleteCopy } from './src/lib/deleteCopy';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
+import TestRenderer, { act } from 'react-test-renderer';
 import { NoticeBanner } from './src/components/NoticeBanner';
+import { useCoPromptRoom } from './src/hooks/useCoPromptRoom';
 import {
   NOTICE_DURATION_MS,
   isNoticeCurrent,
@@ -564,6 +566,120 @@ async function testNoticeBannerAndDismissal() {
   console.log('✅ The banner renders the refusal with a dismiss control and nothing when idle');
 }
 
+// 15. Test DELETE_REFUSED flowing through the real hook into the banner and dismissal
+async function testNoticeReachesTheBanner() {
+  console.log('\n--- 15. Testing DELETE_REFUSED Reaches the Banner ---');
+
+  class FakeWebSocket {
+    static readonly OPEN = 1;
+    static instances: FakeWebSocket[] = [];
+
+    readyState = FakeWebSocket.OPEN;
+    onopen: (() => void) | null = null;
+    onmessage: ((event: { data: string }) => void) | null = null;
+    onclose: (() => void) | null = null;
+    onerror: ((error: unknown) => void) | null = null;
+    sent: string[] = [];
+
+    constructor(readonly url: string) {
+      FakeWebSocket.instances.push(this);
+    }
+
+    send(data: string) {
+      this.sent.push(data);
+    }
+
+    close() {
+      this.readyState = 3;
+    }
+  }
+
+  const globalObj = globalThis as unknown as {
+    WebSocket: unknown;
+    IS_REACT_ACT_ENVIRONMENT?: boolean;
+  };
+  const originalWebSocket = globalObj.WebSocket;
+  const originalActFlag = globalObj.IS_REACT_ACT_ENVIRONMENT;
+  globalObj.WebSocket = FakeWebSocket;
+  globalObj.IS_REACT_ACT_ENVIRONMENT = true;
+
+  const participant: Participant = {
+    clientId: 'notice_client',
+    name: 'Alice',
+    color: '#3b82f6',
+  };
+
+  function Harness() {
+    const room = useCoPromptRoom('notice-integration-room', participant);
+    return React.createElement(NoticeBanner, {
+      notice: room.notice,
+      onDismiss: room.dismissNotice,
+    });
+  }
+
+  let renderer: ReturnType<typeof TestRenderer.create> | null = null;
+
+  try {
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(Harness));
+    });
+
+    const socket = FakeWebSocket.instances[0];
+    if (!socket) throw new Error('The hook did not open a socket');
+
+    await act(async () => {
+      socket.onopen?.();
+      socket.onmessage?.({
+        data: JSON.stringify({
+          type: 'DELETE_REFUSED',
+          reason: 'Bob is viewing that branch.',
+        }),
+      });
+    });
+
+    if (renderer!.root.findByType(NoticeBanner).props.notice !== 'Bob is viewing that branch.') {
+      throw new Error('DELETE_REFUSED did not reach the notice banner');
+    }
+
+    const dismiss = renderer!.root.findByType('button');
+    await act(async () => {
+      dismiss.props.onClick();
+    });
+    if (renderer!.toJSON() !== null) {
+      throw new Error('Dismiss did not clear the notice banner');
+    }
+
+    await act(async () => {
+      socket.onmessage?.({
+        data: JSON.stringify({
+          type: 'DELETE_REFUSED',
+          reason: 'The room head moved.',
+        }),
+      });
+    });
+    if (renderer!.toJSON() === null) {
+      throw new Error('A second refusal did not show a new notice');
+    }
+
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 6200));
+    });
+    if (renderer!.toJSON() !== null) {
+      throw new Error('The notice did not clear itself after its lifetime');
+    }
+
+    console.log('✅ DELETE_REFUSED reaches the banner, Dismiss clears it, and it times out');
+  } finally {
+    if (renderer) {
+      await act(async () => {
+        renderer!.unmount();
+      });
+    }
+    globalObj.WebSocket = originalWebSocket;
+    globalObj.IS_REACT_ACT_ENVIRONMENT = originalActFlag;
+  }
+}
+
 async function main() {
   const TEST_PORT = await getAvailablePort();
   const roomWsUrl = `ws://localhost:${TEST_PORT}/ws`;
@@ -614,6 +730,7 @@ async function main() {
     await testBranchCreationAndDeletionOverWs(roomWsUrl);
     await testTwoClientBranchDeleteRefusal(roomWsUrl);
     await testNoticeBannerAndDismissal();
+    await testNoticeReachesTheBanner();
   } catch (err) {
     testError = err;
   } finally {
