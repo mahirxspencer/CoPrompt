@@ -116,6 +116,7 @@ interface RoomClientState {
   participants: Participant[];
   refusals: string[];
   isGenerating: boolean;
+  erroredMessages: Set<string>;
 }
 
 /** One socket test client: joins a room and keeps the streamed state it needs for assertions. */
@@ -127,6 +128,7 @@ async function openRoomClient(roomWsUrl: string, roomId: string, participant: Pa
     participants: [],
     refusals: [],
     isGenerating: false,
+    erroredMessages: new Set<string>(),
   };
 
   ws.on('message', (raw) => {
@@ -150,6 +152,7 @@ async function openRoomClient(roomWsUrl: string, roomId: string, participant: Pa
         }
         break;
       case 'MESSAGE_RESET':
+        state.erroredMessages.delete(data.message.id);
         if (!state.messages.some((m) => m.id === data.message.id)) {
           state.messages = [...state.messages, data.message];
         } else {
@@ -158,12 +161,16 @@ async function openRoomClient(roomWsUrl: string, roomId: string, participant: Pa
           );
         }
         break;
+      case 'STREAM_START':
+        state.erroredMessages.delete(data.messageId);
+        break;
       case 'STREAM_CHUNK':
         state.messages = state.messages.map((m) =>
           m.id === data.messageId ? { ...m, content: m.content + data.chunk } : m
         );
         break;
       case 'STREAM_END':
+        state.erroredMessages.delete(data.messageId);
         state.messages = state.messages.map((m) =>
           m.id === data.messageId
             ? {
@@ -177,6 +184,7 @@ async function openRoomClient(roomWsUrl: string, roomId: string, participant: Pa
         );
         break;
       case 'STREAM_ERROR':
+        state.erroredMessages.add(data.messageId);
         state.messages = state.messages.map((m) =>
           m.id === data.messageId
             ? {
@@ -209,23 +217,30 @@ async function openRoomClient(roomWsUrl: string, roomId: string, participant: Pa
     state.refusals.length = 0;
   };
 
-  return { ws, state, send, clearRefusals };
+  // A failed stream can carry partial text and a trailing marker, so check both.
+  const isCleanReply = (m: MessageNode) =>
+    m.role === 'assistant' &&
+    m.content.length > 0 &&
+    !state.erroredMessages.has(m.id) &&
+    !m.content.includes('⚠️');
+
+  return { ws, state, send, clearRefusals, isCleanReply };
 }
 
 // 12. Test fork branch creation and branch deletion end to end over the socket
 async function testBranchCreationAndDeletionOverWs(roomWsUrl: string) {
   console.log('\n--- 12. Testing Fork Branch Creation & Branch Deletion Over the Wire ---');
   const roomId = 'test-branch-wire-' + Date.now();
-  const { ws, state, send, clearRefusals } = await openRoomClient(roomWsUrl, roomId, {
-    clientId: 'user_a',
-    name: 'Alice',
-    color: '#3b82f6',
-  });
-  // An error reply is content too, so it must not stand in for a clean demo stream.
-  const finishedReplies = () =>
-    state.messages.filter(
-      (m) => m.role === 'assistant' && m.content.length > 0 && !m.content.startsWith('⚠️')
-    );
+  const { ws, state, send, clearRefusals, isCleanReply } = await openRoomClient(
+    roomWsUrl,
+    roomId,
+    {
+      clientId: 'user_a',
+      name: 'Alice',
+      color: '#3b82f6',
+    }
+  );
+  const finishedReplies = () => state.messages.filter(isCleanReply);
   const lastRefusal = () => state.refusals[state.refusals.length - 1];
 
   // First turn over the wire: prompt, streamed reply, head on the reply, one branch.
@@ -243,7 +258,7 @@ async function testBranchCreationAndDeletionOverWs(roomWsUrl: string) {
   if (!firstPrompt || !firstAnswer) {
     throw new Error('First turn did not produce a prompt and a reply');
   }
-  if (!firstAnswer.content || firstAnswer.content.startsWith('⚠️')) {
+  if (!isCleanReply(firstAnswer)) {
     throw new Error('First answer did not stream cleanly');
   }
   if (state.config?.activeLeafId !== firstAnswer.id) {
@@ -270,7 +285,7 @@ async function testBranchCreationAndDeletionOverWs(roomWsUrl: string) {
   if (!forkedPrompt || !forkedAnswer) {
     throw new Error('Fork run did not produce a prompt and a reply');
   }
-  if (!forkedAnswer.content || forkedAnswer.content.startsWith('⚠️')) {
+  if (!isCleanReply(forkedAnswer)) {
     throw new Error('Forked answer did not stream cleanly');
   }
   if (forkedPrompt.parentId !== firstPrompt.id) {
@@ -412,15 +427,15 @@ async function testTwoClientBranchDeleteRefusal(roomWsUrl: string) {
     return (
       !alice.state.isGenerating &&
       alice.state.messages.length === 2 &&
-      Boolean(reply?.content) &&
-      !reply!.content.startsWith('⚠️')
+      Boolean(reply) &&
+      alice.isCleanReply(reply!)
     );
   });
 
   const sharedPrompt = alice.state.messages.find((m) => m.role === 'user');
   const sharedAnswer = alice.state.messages.find((m) => m.role === 'assistant');
   if (!sharedPrompt || !sharedAnswer) throw new Error('Shared turn was not created');
-  if (!sharedAnswer.content || sharedAnswer.content.startsWith('⚠️')) {
+  if (!alice.isCleanReply(sharedAnswer)) {
     throw new Error('Shared answer did not stream cleanly');
   }
 
@@ -434,7 +449,7 @@ async function testTwoClientBranchDeleteRefusal(roomWsUrl: string) {
     () =>
       !alice.state.isGenerating &&
       alice.state.messages.length === 4 &&
-      alice.state.messages.filter((m) => m.role === 'assistant').length === 2
+      alice.state.messages.filter(alice.isCleanReply).length === 2
   );
 
   const forkedPrompt = alice.state.messages.find((m) => m.content === 'Forked prompt');
@@ -447,7 +462,7 @@ async function testTwoClientBranchDeleteRefusal(roomWsUrl: string) {
       `Fork prompt attached to ${forkedPrompt.parentId}, expected the shared prompt ${sharedPrompt.id}`
     );
   }
-  if (!forkedAnswer.content || forkedAnswer.content.startsWith('⚠️')) {
+  if (!alice.isCleanReply(forkedAnswer)) {
     throw new Error('Forked answer did not stream cleanly');
   }
 
