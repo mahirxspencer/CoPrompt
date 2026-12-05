@@ -59,7 +59,16 @@ interface UseCoPromptRoomReturn {
   clearHistory: () => void;
 }
 
-export function useCoPromptRoom(roomId: string, participant: Participant | null): UseCoPromptRoomReturn {
+export interface UseCoPromptRoomOptions {
+  /** Override the room WebSocket endpoint; defaults to the app's port 3001. */
+  wsUrl?: string;
+}
+
+export function useCoPromptRoom(
+  roomId: string,
+  participant: Participant | null,
+  options: UseCoPromptRoomOptions = {}
+): UseCoPromptRoomReturn {
   const [config, setConfig] = useState<RoomConfig>({ ...DEFAULT_CONFIG });
   const [messages, setMessages] = useState<MessageNode[]>([]);
   const [marginComments, setMarginComments] = useState<MarginComment[]>([]);
@@ -86,6 +95,7 @@ export function useCoPromptRoom(roomId: string, participant: Participant | null)
 
   const wsRef = useRef<WebSocket | null>(null);
   const reconnectTimeoutRef = useRef<NodeJS.Timeout | null>(null);
+  const wsUrlOverride = options.wsUrl;
 
   const sendWs = useCallback((msg: WsClientMessage) => {
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
@@ -99,10 +109,11 @@ export function useCoPromptRoom(roomId: string, participant: Participant | null)
     let isSubscribed = true;
 
     function connect() {
-      const serverHost = typeof window !== 'undefined'
-        ? `${window.location.hostname}:3001`
-        : 'localhost:3001';
-      const wsUrl = `ws://${serverHost}/ws`;
+      const wsUrl =
+        wsUrlOverride ??
+        (typeof window !== 'undefined'
+          ? `ws://${window.location.hostname}:3001/ws`
+          : 'ws://localhost:3001/ws');
 
       const ws = new WebSocket(wsUrl);
       wsRef.current = ws;
@@ -278,7 +289,7 @@ export function useCoPromptRoom(roomId: string, participant: Participant | null)
         wsRef.current.close();
       }
     };
-  }, [roomId, participant]);
+  }, [roomId, participant, wsUrlOverride]);
 
   const effectiveLeafId = isFollowingShared ? config.activeLeafId : viewedLeafId;
 
