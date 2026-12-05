@@ -1983,6 +1983,30 @@ async function testYjsPersistenceRoundTrip() {
   yjsPersistence.setSaveFailureNotifier(null);
   fs.unlinkSync(saveFailDocPath);
   saveFailDoc.destroy();
+
+  // A throwing notice callback must not abort binding or the update listener.
+  const throwingDocName = `coprompt-room-throwing-${Date.now()}`;
+  const throwingDocPath = path.join(DATA_YDOCS_DIR, `${throwingDocName}.bin`);
+  fs.writeFileSync(throwingDocPath, Buffer.from([0xff, 0xff, 0xff, 0xff]));
+  yjsPersistence.setRecoveryNotifier(() => {
+    throw new Error('simulated notifier failure');
+  });
+  const throwingDoc = new Y.Doc();
+  try {
+    yjsPersistence.bindState(throwingDocName, throwingDoc);
+  } catch {
+    throw new Error('A throwing recovery notifier aborted Yjs binding');
+  }
+  if (!yjsPersistence.getRecoveryNotice(throwingDocName)?.includes('could not be read')) {
+    throw new Error('A throwing notifier lost the Yjs recovery state');
+  }
+  yjsPersistence.setRecoveryNotifier(null);
+  const throwingBackups = fs
+    .readdirSync(DATA_YDOCS_DIR)
+    .filter((file) => file.startsWith(`${throwingDocName}.bin.corrupt-`));
+  for (const file of throwingBackups) fs.unlinkSync(path.join(DATA_YDOCS_DIR, file));
+  if (fs.existsSync(throwingDocPath)) fs.unlinkSync(throwingDocPath);
+  throwingDoc.destroy();
   console.log('✅ A corrupt Yjs document is preserved before a fresh one is written');
   console.log('✅ A failed Yjs save is reported and clears after a successful write');
 }
@@ -2155,6 +2179,19 @@ async function testInterruptedStreamRecovery() {
     throw new Error('A failed save did not notify the room');
   }
 
+  // A socket that throws on send must not take down the room or persistence.
+  const throwingWs = {
+    readyState: 1,
+    send: () => {
+      throw new Error('simulated closed socket');
+    },
+  } as unknown as WebSocket;
+  try {
+    roomManager.sendToClient(throwingWs, { type: 'DELETE_REFUSED', reason: 'test' });
+  } catch {
+    throw new Error('A throwing socket escaped the send guard');
+  }
+
   // A client joining after the failure (and after any banner was dismissed) must see
   // that saving is still paused, not a normal room.
   const laterNotices: string[] = [];
@@ -2172,6 +2209,10 @@ async function testInterruptedStreamRecovery() {
   });
   if (!laterNotices.some((notice) => notice.includes('cannot be saved'))) {
     throw new Error('A later joiner was not told that saving is paused');
+  }
+  const laterCombined = laterNotices.find((notice) => notice.includes('backup was preserved'));
+  if (!laterCombined?.includes('cannot be saved')) {
+    throw new Error('Join warnings overwrote each other instead of being combined');
   }
   for (const file of fs.readdirSync(DATA_ROOMS_DIR)) {
     if (!noticeFilesBefore.has(file)) fs.unlinkSync(path.join(DATA_ROOMS_DIR, file));

@@ -49,12 +49,23 @@ class YjsPersistence {
   private recordSaveFailure(docName: string, notice: string): void {
     const wasNew = !this.saveFailures.has(docName);
     this.saveFailures.set(docName, notice);
-    if (wasNew) this.saveFailureNotifier?.(docName, notice);
+    if (wasNew) {
+      try {
+        this.saveFailureNotifier?.(docName, notice);
+      } catch (err) {
+        // A delivery failure must never abort the write path or a bind.
+        console.error('[YjsPersistence] Save-failure notifier failed:', err);
+      }
+    }
   }
 
   private recordRecovery(docName: string, notice: string): void {
     this.recoveryNotices.set(docName, notice);
-    this.recoveryNotifier?.(docName, notice);
+    try {
+      this.recoveryNotifier?.(docName, notice);
+    } catch (err) {
+      console.error('[YjsPersistence] Recovery notifier failed:', err);
+    }
   }
 
   constructor() {
@@ -106,24 +117,27 @@ class YjsPersistence {
       console.error(`[YjsPersistence] Failed to restore doc "${docName}":`, err);
       // Do not let the next debounced write replace the only copy of a document we
       // could not read. Preserve it before starting the fresh doc that is now bound.
-      try {
-        const backupPath = `${sourcePath}.corrupt-${Date.now()}`;
-        fs.renameSync(sourcePath, backupPath);
-        this.recordRecovery(
-          docName,
-          `The shared prompt document could not be read. A backup was preserved as ${path.basename(backupPath)}; it started fresh.`
-        );
-        console.error(`[YjsPersistence] Preserved the unreadable doc at ${backupPath}`);
-      } catch (backupErr) {
-        this.protectedDocs.add(sourcePath);
-        this.recordRecovery(
-          docName,
-          'The shared prompt document is unreadable and could not be backed up. Saving is paused to protect it; stop the server and recover the file in data/ydocs.'
-        );
-        console.error(
-          `[YjsPersistence] Could not preserve the unreadable doc at ${sourcePath}:`,
-          backupErr
-        );
+      // If it is already protected, do not retry the failed rename on every connection.
+      if (!this.protectedDocs.has(sourcePath)) {
+        try {
+          const backupPath = `${sourcePath}.corrupt-${Date.now()}`;
+          fs.renameSync(sourcePath, backupPath);
+          this.recordRecovery(
+            docName,
+            `The shared prompt document could not be read. A backup was preserved as ${path.basename(backupPath)}; it started fresh.`
+          );
+          console.error(`[YjsPersistence] Preserved the unreadable doc at ${backupPath}`);
+        } catch (backupErr) {
+          this.protectedDocs.add(sourcePath);
+          this.recordRecovery(
+            docName,
+            'The shared prompt document is unreadable and could not be backed up. Saving is paused to protect it; stop the server and recover the file in data/ydocs.'
+          );
+          console.error(
+            `[YjsPersistence] Could not preserve the unreadable doc at ${sourcePath}:`,
+            backupErr
+          );
+        }
       }
     }
 
