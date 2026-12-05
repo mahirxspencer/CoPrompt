@@ -20,7 +20,7 @@ import {
 import {
   getVisibleBranchMessages,
   getAllBranchLeaves,
-  collectBranchIds,
+  checkBranchDelete,
   getSubtreeSizes,
 } from '@/lib/branchUtils';
 import { MessageItem } from './MessageItem';
@@ -99,20 +99,20 @@ export function Workspace({
     return groups;
   }, [messages]);
 
-  // Client mirror of the server's delete rules; the server remains the gate, this only
-  // decides whether the trash is worth showing. A participant with no explicit
-  // viewedLeafId is following the head, which is never deletable as a side branch.
+  // The same policy the server enforces decides whether the trash is worth showing. The
+  // local view is included because its SET_VIEWED_LEAF broadcast can still be in flight.
   const branchEntries = useMemo(
     () =>
       leaves.map((leaf) => {
-        const ids = collectBranchIds(messages, leaf.id);
-        const holdsHead = Boolean(config.activeLeafId && ids.has(config.activeLeafId));
-        const someoneViewing =
-          participants.some((p) => Boolean(p.viewedLeafId && ids.has(p.viewedLeafId))) ||
-          Boolean(viewedLeafId && ids.has(viewedLeafId));
-        return { leaf, canDelete: ids.size > 0 && !holdsHead && !someoneViewing };
+        const check = checkBranchDelete(messages, leaf.id, config.activeLeafId, [
+          ...participants.map((p) => ({ name: p.name, leafId: p.viewedLeafId })),
+          ...(viewedLeafId
+            ? [{ name: currentParticipant?.name ?? 'You', leafId: viewedLeafId }]
+            : []),
+        ]);
+        return { leaf, canDelete: 'removed' in check };
       }),
-    [leaves, messages, config.activeLeafId, participants, viewedLeafId]
+    [leaves, messages, config.activeLeafId, participants, viewedLeafId, currentParticipant]
   );
 
   const handleScroll = () => {

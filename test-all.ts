@@ -1245,6 +1245,53 @@ async function testTurnDeletion() {
   }
   console.log('✅ Deleting half a compare pair leaves the survivor as a normal reply');
 
+  // Deleting the compare response that holds the head must repair the head as well.
+  const headRoomId = 'test-delete-compare-head-' + Date.now();
+  const hq = roomManager.addMessage(headRoomId, {
+    parentId: null,
+    role: 'user',
+    authorName: 'Alice',
+    content: 'Head compare prompt',
+  });
+  const hFirst = roomManager.addMessage(headRoomId, {
+    parentId: hq.id,
+    role: 'assistant',
+    authorName: 'Model A',
+    modelId: 'google/gemini-2.5-flash',
+    content: 'Head response',
+    compareGroupId: 'cmp_head',
+  });
+  const hSecond = roomManager.addMessage(headRoomId, {
+    parentId: hq.id,
+    role: 'assistant',
+    authorName: 'Model B',
+    modelId: 'anthropic/claude-3.5-sonnet',
+    content: 'Other response',
+    compareGroupId: 'cmp_head',
+  });
+  if (roomManager.getOrCreateRoom(headRoomId).config.activeLeafId !== hFirst.id) {
+    throw new Error('Compare head should sit on the first response before the delete');
+  }
+
+  roomManager.deleteMessage(headRoomId, hFirst.id);
+  const headRoom = roomManager.getOrCreateRoom(headRoomId);
+  if (headRoom.config.activeLeafId !== hSecond.id) {
+    throw new Error(
+      `Deleting the head compare response left the head at ${headRoom.config.activeLeafId}`
+    );
+  }
+  if (headRoom.messages.find((m) => m.id === hSecond.id)?.compareGroupId !== undefined) {
+    throw new Error('Surviving compare response kept a dangling compare group after a head delete');
+  }
+  if (
+    !getAllBranchLeaves(headRoom.messages).some(
+      (leaf) => leaf.id === headRoom.config.activeLeafId
+    )
+  ) {
+    throw new Error('Head is not a tip after deleting the head compare response');
+  }
+  console.log('✅ Deleting the head compare response moves the head to the surviving tip');
+
   // "Only" remove: one mid-branch message goes, its children take its place.
   const onlyRoomId = 'test-delete-only-' + Date.now();
   const op = roomManager.addMessage(onlyRoomId, {
