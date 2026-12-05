@@ -2001,6 +2001,52 @@ async function testInterruptedStreamRecovery() {
   }
   fs.unlinkSync(blockedPath);
 
+  // Recovery and paused saving must reach the room UI, not only the server log.
+  const noticeRoomId = 'test-save-notice-' + Date.now();
+  const noticePath = path.join(DATA_ROOMS_DIR, `${noticeRoomId}.json`);
+  const noticeFilesBefore = new Set(fs.readdirSync(DATA_ROOMS_DIR));
+  fs.writeFileSync(noticePath, '{"broken":', 'utf-8');
+  (fs as any).renameSync = () => {
+    throw new Error('simulated backup failure');
+  };
+  try {
+    persistence.loadRoom(noticeRoomId);
+  } finally {
+    (fs as any).renameSync = realRenameSync;
+  }
+  if (!persistence.getRecoveryNotice(noticeRoomId)?.includes('Saving is paused')) {
+    throw new Error('A paused room did not record a recovery notice');
+  }
+
+  const sentNotices: string[] = [];
+  const noticeWs = {
+    readyState: 1,
+    send: (raw: string) => {
+      const message = JSON.parse(raw.toString());
+      if (message.type === 'DELETE_REFUSED') sentNotices.push(message.reason);
+    },
+  } as unknown as WebSocket;
+  roomManager.joinRoom(noticeRoomId, {
+    ws: noticeWs,
+    participant: { clientId: 'notice_reader', name: 'Reader', color: '#14b8a6' },
+    roomId: noticeRoomId,
+  });
+  roomManager.addMessage(noticeRoomId, {
+    parentId: null,
+    role: 'user',
+    authorName: 'Reader',
+    content: 'persist this',
+  });
+  if (!sentNotices.some((notice) => notice.includes('backup was preserved'))) {
+    throw new Error('Joining a recovered room did not show its recovery notice');
+  }
+  if (!sentNotices.some((notice) => notice.includes('cannot be saved'))) {
+    throw new Error('A failed save did not notify the room');
+  }
+  for (const file of fs.readdirSync(DATA_ROOMS_DIR)) {
+    if (!noticeFilesBefore.has(file)) fs.unlinkSync(path.join(DATA_ROOMS_DIR, file));
+  }
+
   // Distinct room IDs must never share a file, even when they sanitize the same way.
   const collisionBase = 'test-id-collision-' + Date.now();
   const slashRoomId = `${collisionBase}-a/b`;
