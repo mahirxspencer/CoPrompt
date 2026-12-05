@@ -870,6 +870,101 @@ async function testNoticeReachesTheBanner(roomWsUrl: string) {
   }
 }
 
+// 17. A reload ignores its superseded socket and keeps the replacement connected
+async function testReloadedSocketTakesOver(roomWsUrl: string) {
+  console.log('\n--- 17. Testing a Reloaded Socket Takes Over Its Old Identity ---');
+  const roomId = 'test-reload-identity-' + Date.now();
+  const participant: Participant = {
+    clientId: 'reload_client',
+    name: 'Reloader',
+    color: '#8b5cf6',
+  };
+
+  async function connect(who: Participant) {
+    const ws = new WebSocket(roomWsUrl);
+    const messages: any[] = [];
+    ws.on('message', (raw) => messages.push(JSON.parse(raw.toString())));
+    await new Promise<void>((resolve, reject) => {
+      ws.once('open', resolve);
+      ws.once('error', reject);
+    });
+    ws.send(JSON.stringify({ type: 'JOIN_ROOM', roomId, participant: who }));
+    await until('reloaded client to join', () =>
+      messages.some((m) => m.type === 'ROOM_STATE')
+    );
+    return { ws, messages };
+  }
+
+  const beforeReload = await connect(participant);
+  const afterReload = await connect(participant);
+
+  // Both sockets claim one identity; only the newer one may mutate the room.
+  beforeReload.messages.length = 0;
+  afterReload.messages.length = 0;
+  beforeReload.ws.send(
+    JSON.stringify({
+      type: 'SEND_MESSAGE',
+      message: {
+        parentId: null,
+        role: 'user',
+        authorName: 'Reloader',
+        content: 'Ghost turn',
+      },
+    })
+  );
+  await sleep(300);
+  if (
+    afterReload.messages.some(
+      (m) => m.type === 'MESSAGE_ADDED' && m.message.content === 'Ghost turn'
+    )
+  ) {
+    throw new Error('A superseded socket was allowed to add a message');
+  }
+
+  // The old socket's close event must not remove the replacement from the room.
+  beforeReload.ws.close();
+  await sleep(300);
+  afterReload.ws.send(
+    JSON.stringify({
+      type: 'SEND_MESSAGE',
+      message: {
+        parentId: null,
+        role: 'user',
+        authorName: 'Reloader',
+        content: 'Live turn',
+      },
+    })
+  );
+  await until('the replacement socket to receive a room broadcast', () =>
+    afterReload.messages.some(
+      (m) => m.type === 'MESSAGE_ADDED' && m.message.content === 'Live turn'
+    )
+  );
+
+  // A third socket reads the real room: the replacement must still be present, and
+  // the superseded socket's message must never have landed.
+  const observer = await connect({
+    clientId: 'observer_client',
+    name: 'Observer',
+    color: '#14b8a6',
+  });
+  const roomState = observer.messages.find((m) => m.type === 'ROOM_STATE');
+  if (!roomState) throw new Error('Observer did not receive the room state');
+  if (!roomState.participants.some((p: Participant) => p.clientId === participant.clientId)) {
+    throw new Error('The old socket close removed the replacement participant');
+  }
+  if (roomState.messages.some((m: MessageNode) => m.content === 'Ghost turn')) {
+    throw new Error('A superseded socket message reached the room');
+  }
+  if (!roomState.messages.some((m: MessageNode) => m.content === 'Live turn')) {
+    throw new Error('The replacement socket was not actually in the room');
+  }
+
+  observer.ws.close();
+  afterReload.ws.close();
+  console.log('✅ A reloaded socket ignores the old connection and survives its close');
+}
+
 // 16. Test the socket client's stream-error handling without a socket
 function testSocketClientStreamErrors() {
   console.log('\n--- 16. Testing Socket Client Stream Errors ---');
@@ -972,6 +1067,7 @@ async function main() {
     await testNoticeBannerAndDismissal();
     await testNoticeReachesTheBanner(roomWsUrl);
     testSocketClientStreamErrors();
+    await testReloadedSocketTakesOver(roomWsUrl);
   } catch (err) {
     testError = err;
   } finally {

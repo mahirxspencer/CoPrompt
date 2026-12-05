@@ -78,6 +78,19 @@ copromptWss.on('connection', (ws: WebSocket) => {
     try {
       const data: WsClientMessage = JSON.parse(raw.toString());
 
+      // A reload can briefly run two sockets under one clientId. Only the newest may
+      // act, or the old tab could still type, delete, or move the room after being
+      // replaced. JOIN_ROOM is how a socket becomes current in the first place.
+      if (data.type !== 'JOIN_ROOM') {
+        if (!currentRoomId || !currentClientId) return;
+        if (!roomManager.isCurrentConnection(currentRoomId, currentClientId, ws)) {
+          console.warn(
+            `[Server] Ignoring ${data.type} from a superseded connection in room ${currentRoomId}`
+          );
+          return;
+        }
+      }
+
       switch (data.type) {
         case 'JOIN_ROOM': {
           currentRoomId = data.roomId;
@@ -330,7 +343,7 @@ copromptWss.on('connection', (ws: WebSocket) => {
 
   ws.on('close', () => {
     if (currentRoomId && currentClientId) {
-      roomManager.leaveRoom(currentRoomId, currentClientId);
+      roomManager.leaveRoom(currentRoomId, currentClientId, ws);
     }
   });
 
