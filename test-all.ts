@@ -1876,6 +1876,28 @@ async function testInterruptedStreamRecovery() {
   if (fs.existsSync(`${atomicPath}.tmp`)) {
     throw new Error('A failed room save left its temp file behind');
   }
+
+  // A failed write phase must behave the same way.
+  const realWriteFileSync = fs.writeFileSync;
+  (fs as any).writeFileSync = () => {
+    throw new Error('simulated write failure');
+  };
+  try {
+    persistence.saveRoom(
+      atomicRoomId,
+      { ...DEFAULT_CONFIG },
+      [{ ...oldMessage, id: 'msg_atomic_write_fail', content: 'Must not replace' }],
+      []
+    );
+  } finally {
+    (fs as any).writeFileSync = realWriteFileSync;
+  }
+  if (fs.readFileSync(atomicPath, 'utf-8') !== beforeFailedSave) {
+    throw new Error('A failed write replaced the previous room file');
+  }
+  if (fs.existsSync(`${atomicPath}.tmp`)) {
+    throw new Error('A failed write left its temp file behind');
+  }
   fs.unlinkSync(atomicPath);
 
   // An unreadable room is preserved beside the data, not silently discarded.
@@ -1894,6 +1916,30 @@ async function testInterruptedStreamRecovery() {
   }
   fs.unlinkSync(path.join(DATA_ROOMS_DIR, corruptBackups[0]));
   if (fs.existsSync(corruptPath)) fs.unlinkSync(corruptPath);
+
+  // If the unreadable file cannot be moved aside, the room must not become a writable
+  // empty room that overwrites the only copy.
+  const blockedRoomId = 'test-blocked-corrupt-' + Date.now();
+  const blockedPath = path.join(DATA_ROOMS_DIR, `${blockedRoomId}.json`);
+  fs.writeFileSync(blockedPath, '{"still": "the only copy"', 'utf-8');
+  (fs as any).renameSync = () => {
+    throw new Error('simulated backup failure');
+  };
+  try {
+    persistence.loadRoom(blockedRoomId);
+    persistence.saveRoom(
+      blockedRoomId,
+      { ...DEFAULT_CONFIG },
+      [{ ...oldMessage, id: 'msg_blocked', content: 'Must not overwrite' }],
+      []
+    );
+  } finally {
+    (fs as any).renameSync = realRenameSync;
+  }
+  if (fs.readFileSync(blockedPath, 'utf-8') !== '{"still": "the only copy"') {
+    throw new Error('An unpreservable room was overwritten by a fresh save');
+  }
+  fs.unlinkSync(blockedPath);
   console.log('✅ Failed saves keep the old room, and unreadable rooms are preserved');
 
   // A room persisted mid-stream must not restore a message stuck in streaming state
