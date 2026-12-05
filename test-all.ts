@@ -1838,9 +1838,63 @@ async function testYjsPersistenceRoundTrip() {
   }
 }
 
-// 7. Test interrupted-stream recovery and in-place retry
+// 7. Test interrupted-stream recovery, in-place retry, and room-file safety
 async function testInterruptedStreamRecovery() {
   console.log('\n--- 7. Testing Interrupted Stream Recovery & Retry ---');
+
+  // A failed atomic save must leave the previous room bytes untouched and no temp file.
+  const atomicRoomId = 'test-atomic-' + Date.now();
+  const atomicPath = path.join(DATA_ROOMS_DIR, `${atomicRoomId}.json`);
+  const oldMessage: MessageNode = {
+    id: 'msg_atomic_old',
+    parentId: null,
+    role: 'user',
+    authorName: 'Tester',
+    content: 'Keep this room intact',
+    createdAt: Date.now(),
+  };
+  persistence.saveRoom(atomicRoomId, { ...DEFAULT_CONFIG }, [oldMessage], []);
+  const beforeFailedSave = fs.readFileSync(atomicPath, 'utf-8');
+  const realRenameSync = fs.renameSync;
+  (fs as any).renameSync = () => {
+    throw new Error('simulated rename failure');
+  };
+  try {
+    persistence.saveRoom(
+      atomicRoomId,
+      { ...DEFAULT_CONFIG },
+      [{ ...oldMessage, id: 'msg_atomic_new', content: 'Must not replace' }],
+      []
+    );
+  } finally {
+    (fs as any).renameSync = realRenameSync;
+  }
+  const afterFailedSave = fs.readFileSync(atomicPath, 'utf-8');
+  if (afterFailedSave !== beforeFailedSave) {
+    throw new Error('A failed room save replaced the previous room file');
+  }
+  if (fs.existsSync(`${atomicPath}.tmp`)) {
+    throw new Error('A failed room save left its temp file behind');
+  }
+  fs.unlinkSync(atomicPath);
+
+  // An unreadable room is preserved beside the data, not silently discarded.
+  const corruptRoomId = 'test-corrupt-' + Date.now();
+  const corruptPath = path.join(DATA_ROOMS_DIR, `${corruptRoomId}.json`);
+  fs.writeFileSync(corruptPath, '{"messages": [', 'utf-8');
+  const fresh = persistence.loadRoom(corruptRoomId);
+  if (fresh.messages.length !== 0) {
+    throw new Error('A corrupt room did not load fresh');
+  }
+  const corruptBackups = fs
+    .readdirSync(DATA_ROOMS_DIR)
+    .filter((file) => file.startsWith(`${corruptRoomId}.json.corrupt-`));
+  if (corruptBackups.length !== 1) {
+    throw new Error(`Corrupt room was not preserved exactly once: ${corruptBackups.length}`);
+  }
+  fs.unlinkSync(path.join(DATA_ROOMS_DIR, corruptBackups[0]));
+  if (fs.existsSync(corruptPath)) fs.unlinkSync(corruptPath);
+  console.log('✅ Failed saves keep the old room, and unreadable rooms are preserved');
 
   // A room persisted mid-stream must not restore a message stuck in streaming state
   const interruptedRoomId = 'test-interrupt-' + Date.now();

@@ -50,6 +50,15 @@ export class Persistence {
         };
       } catch (err) {
         console.error(`[Persistence] Failed to parse room ${roomId}, initializing fresh:`, err);
+        // Never silently discard a damaged room: keep the bytes for recovery and let
+        // the next save start a clean file.
+        try {
+          const backupPath = `${filePath}.corrupt-${Date.now()}`;
+          fs.renameSync(filePath, backupPath);
+          console.error(`[Persistence] Preserved the unreadable room at ${backupPath}`);
+        } catch (backupErr) {
+          console.error(`[Persistence] Could not preserve the unreadable room:`, backupErr);
+        }
       }
     }
 
@@ -77,9 +86,18 @@ export class Persistence {
       marginComments,
       systemPrompt,
     };
+    const tmpPath = `${filePath}.tmp`;
     try {
-      fs.writeFileSync(filePath, JSON.stringify(data, null, 2), 'utf-8');
+      // A crash must never leave a half-written room: write the whole file beside the
+      // real one, then swap it in. A failed write leaves the previous room intact.
+      fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), 'utf-8');
+      fs.renameSync(tmpPath, filePath);
     } catch (err) {
+      try {
+        if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+      } catch {
+        // best-effort cleanup; the old room is still intact
+      }
       console.error(`[Persistence] Failed to save room ${roomId}:`, err);
     }
   }
