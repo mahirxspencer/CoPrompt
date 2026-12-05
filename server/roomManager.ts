@@ -13,6 +13,9 @@ import {
 } from '../src/types/room';
 import { persistence } from './persistence';
 import { yjsPersistence } from './yjsPersistence';
+
+const ROOM_SAVE_FAILURE_NOTICE =
+  'Changes to this room cannot be saved. Its previous file is the only copy; stop the server and recover it in data/rooms.';
 import { DEFAULT_CONFIG } from '../src/lib/constants';
 import {
   checkBranchDelete,
@@ -96,34 +99,23 @@ export class RoomManager {
     this.sendToClient(connectedClient.ws, stateMsg);
 
     // A room that started fresh after an unreadable save, or whose saves are paused,
-    // must not look normal to the people joining it.
-    const recoveryNotice = persistence.getRecoveryNotice(roomId);
-    if (recoveryNotice) {
-      this.sendToClient(connectedClient.ws, {
-        type: 'DELETE_REFUSED',
-        reason: recoveryNotice,
-      });
-    }
-    if (this.saveFailureNotified.has(roomId)) {
-      this.sendToClient(connectedClient.ws, {
-        type: 'DELETE_REFUSED',
-        reason:
-          'Changes to this room cannot be saved. Its previous file is the only copy; stop the server and recover it in data/rooms.',
-      });
-    }
+    // must not look normal to the people joining it. The banner holds one notice, so
+    // combine them rather than letting the last warning hide the others.
     const promptName = `coprompt-room-${roomId}`;
-    const promptNotice = yjsPersistence.getRecoveryNotice(promptName);
-    if (promptNotice) {
+    const joinNotices = Array.from(
+      new Set(
+        [
+          persistence.getRecoveryNotice(roomId),
+          this.saveFailureNotified.has(roomId) ? ROOM_SAVE_FAILURE_NOTICE : undefined,
+          yjsPersistence.getRecoveryNotice(promptName),
+          yjsPersistence.getSaveFailureNotice(promptName),
+        ].filter((notice): notice is string => Boolean(notice))
+      )
+    );
+    if (joinNotices.length > 0) {
       this.sendToClient(connectedClient.ws, {
         type: 'DELETE_REFUSED',
-        reason: promptNotice,
-      });
-    }
-    const promptSaveFailure = yjsPersistence.getSaveFailureNotice(promptName);
-    if (promptSaveFailure) {
-      this.sendToClient(connectedClient.ws, {
-        type: 'DELETE_REFUSED',
-        reason: promptSaveFailure,
+        reason: joinNotices.join(' '),
       });
     }
 
@@ -573,14 +565,23 @@ export class RoomManager {
     room.participants.forEach((client, clientId) => {
       if (excludeClientId && clientId === excludeClientId) return;
       if (client.ws.readyState === WebSocket.OPEN) {
-        client.ws.send(payload);
+        try {
+          client.ws.send(payload);
+        } catch (err) {
+          // One broken socket must not stop delivery, persistence, or Yjs binding.
+          console.error(`[RoomManager] Failed to send to ${clientId} in ${roomId}:`, err);
+        }
       }
     });
   }
 
   public sendToClient(ws: WebSocket, message: WsServerMessage): void {
     if (ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify(message));
+      try {
+        ws.send(JSON.stringify(message));
+      } catch (err) {
+        console.error('[RoomManager] Failed to send to client:', err);
+      }
     }
   }
 
@@ -598,8 +599,7 @@ export class RoomManager {
         this.saveFailureNotified.add(roomId);
         this.broadcastToRoom(roomId, {
           type: 'DELETE_REFUSED',
-          reason:
-            'Changes to this room cannot be saved. Its previous file is the only copy; stop the server and recover it in data/rooms.',
+          reason: ROOM_SAVE_FAILURE_NOTICE,
         });
       }
     } else {
