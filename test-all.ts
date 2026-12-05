@@ -434,7 +434,7 @@ async function testTwoClientBranchDeleteRefusal(roomWsUrl: string) {
     name: 'Alice',
     color: '#3b82f6',
   });
-  const bob = await openRoomClient(roomWsUrl, roomId, {
+  let bob = await openRoomClient(roomWsUrl, roomId, {
     clientId: 'two_b',
     name: 'Bob',
     color: '#3b82f6',
@@ -512,6 +512,24 @@ async function testTwoClientBranchDeleteRefusal(roomWsUrl: string) {
     throw new Error('The viewed branch was deleted despite the refusal');
   }
   console.log('✅ Two clients: deleting a branch a teammate is viewing is refused by name');
+
+  // Take over Bob's identity while the old socket is still present, and deliberately
+  // do not re-announce the view. The replacement must be protected immediately.
+  const oldBob = bob;
+  bob = await openRoomClient(roomWsUrl, roomId, {
+    clientId: 'two_b',
+    name: 'Bob',
+    color: '#3b82f6',
+  });
+  await until(
+    'the replacement viewer to keep the fork without re-announcing it',
+    () =>
+      alice.state.participants.some(
+        (p) => p.clientId === 'two_b' && p.viewedLeafId === forkedAnswer.id
+      )
+  );
+  oldBob.ws.close();
+  console.log('✅ A replacement viewer is protected before it re-announces its branch');
 
   bob.send({ type: 'SET_VIEWED_LEAF', leafId: null });
   await until(
@@ -894,7 +912,7 @@ async function testReloadedSocketTakesOver(roomWsUrl: string) {
   };
   roomManager.joinRoom(identityRoomId, {
     ws: staleSocket,
-    participant: identityParticipant,
+    participant: { ...identityParticipant, viewedLeafId: 'branch_tip' },
     roomId: identityRoomId,
   });
   const replacedSocket = roomManager.joinRoom(identityRoomId, {
@@ -910,6 +928,12 @@ async function testReloadedSocketTakesOver(roomWsUrl: string) {
   }
   if (roomManager.isCurrentConnection(identityRoomId, 'same_identity', staleSocket)) {
     throw new Error('The superseded socket still owned the identity');
+  }
+  if (
+    roomManager.getOrCreateRoom(identityRoomId).participants.get('same_identity')
+      ?.participant.viewedLeafId !== 'branch_tip'
+  ) {
+    throw new Error('The replacement lost the previous viewed branch');
   }
   roomManager.leaveRoom(identityRoomId, 'same_identity', staleSocket);
   if (!roomManager.getOrCreateRoom(identityRoomId).participants.has('same_identity')) {
