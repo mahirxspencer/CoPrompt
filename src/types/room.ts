@@ -43,12 +43,20 @@ export type MarginComment = {
   createdAt: number;
 };
 
+/**
+ * How much of the branch a delete removes: the message and everything below it,
+ * or just the message itself with its children lifted onto its parent.
+ */
+export type DeleteMode = 'subtree' | 'node';
+
 export type RoomConfig = {
   modelA: string;
   modelB: string;
   compareMode: boolean;
   temperature: number;
   activeLeafId: string | null; // tracks the shared room head branch
+  /** Explicit compare picks: compareGroupId -> chosen assistant message id. */
+  comparePicks?: Record<string, string>;
 };
 
 export type RoomData = {
@@ -86,7 +94,9 @@ export type WsClientMessage =
       comment: Omit<MarginComment, 'id' | 'createdAt' | 'resolved'>;
     }
   | { type: 'RESOLVE_MARGIN_COMMENT'; commentId: string; resolved?: boolean }
-  | { type: 'SET_ACTIVE_LEAF'; leafId: string }
+  | { type: 'DELETE_MESSAGE'; messageId: string; mode?: DeleteMode }
+  | { type: 'DELETE_BRANCH'; leafId: string }
+  | { type: 'SET_ACTIVE_LEAF'; leafId: string; pickWinner?: boolean }
   | { type: 'SET_VIEWED_LEAF'; leafId: string | null }
   | { type: 'CLEAR_HISTORY' };
 
@@ -124,6 +134,7 @@ export type WsServerMessage =
   | { type: 'STREAM_ERROR'; messageId?: string; error: string }
   | { type: 'MARGIN_COMMENT_ADDED'; comment: MarginComment }
   | { type: 'MARGIN_COMMENT_RESOLVED'; commentId: string; resolved: boolean }
+  | { type: 'DELETE_REFUSED'; reason: string }
   | {
       type: 'GENERATION_STATUS';
       isGenerating: boolean;

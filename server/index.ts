@@ -125,7 +125,11 @@ copromptWss.on('connection', (ws: WebSocket) => {
 
           // 2. Setup concurrency lock
           const abortController = new AbortController();
-          const isCompare = data.compareMode ?? room.config.compareMode;
+          // Comparing a model against itself doubles the spend for no information, so a
+          // room configured that way runs the one model instead.
+          const isCompare =
+            (data.compareMode ?? room.config.compareMode) &&
+            room.config.modelA !== room.config.modelB;
           const modelInfo = isCompare
             ? `${room.config.modelA} vs ${room.config.modelB}`
             : room.config.modelA;
@@ -260,13 +264,53 @@ copromptWss.on('connection', (ws: WebSocket) => {
 
         case 'SET_ACTIVE_LEAF': {
           if (!currentRoomId) return;
-          roomManager.setActiveLeaf(currentRoomId, data.leafId);
+          const headId = roomManager.setActiveLeaf(
+            currentRoomId,
+            data.leafId,
+            data.pickWinner === true
+          );
+          // The head is normalized to a real tip, so this browser follows that tip too
+          // instead of reporting itself on a fork point that has no branch chip.
+          if (headId && currentClientId) {
+            roomManager.setViewedLeaf(currentRoomId, currentClientId, headId);
+          }
           break;
         }
 
         case 'SET_VIEWED_LEAF': {
           if (!currentRoomId || !currentClientId) return;
           roomManager.setViewedLeaf(currentRoomId, currentClientId, data.leafId);
+          break;
+        }
+
+        case 'DELETE_MESSAGE': {
+          if (!currentRoomId) return;
+          const deleted = roomManager.deleteMessage(
+            currentRoomId,
+            data.messageId,
+            data.mode ?? 'subtree'
+          );
+          if (!deleted) {
+            // A chip or button can outlive its message when a teammate deletes first.
+            roomManager.sendToClient(ws, {
+              type: 'DELETE_REFUSED',
+              reason: 'That message is already gone; the conversation changed.',
+            });
+          }
+          break;
+        }
+
+        case 'DELETE_BRANCH': {
+          if (!currentRoomId) return;
+          const result = roomManager.deleteBranch(currentRoomId, data.leafId);
+          if ('refused' in result) {
+            console.warn(
+              `[Server] Branch delete refused in room ${currentRoomId}: ${result.refused}`
+            );
+            // The client derives the same rules, but a race (a teammate starts viewing
+            // between render and click) can only be answered here. Say why.
+            roomManager.sendToClient(ws, { type: 'DELETE_REFUSED', reason: result.refused });
+          }
           break;
         }
 

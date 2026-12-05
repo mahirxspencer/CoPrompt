@@ -89,6 +89,8 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
 
   const inputCostA = estimateCostUsd(modelA, estimatedTokens, 0);
   const inputCostB = compareMode ? estimateCostUsd(modelB, estimatedTokens, 0) : null;
+  // Comparing a model with itself produces two identical cards for double the spend.
+  const compareConflict = compareMode && Boolean(modelB) && modelA === modelB;
 
   const handleTrigger = () => {
     if (isGenerating) {
@@ -97,7 +99,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     }
 
     // Whisper messages stay human-only, so they are still allowed.
-    if (!isWhisperMode && blockedReason) return;
+    if (!isWhisperMode && (blockedReason || compareConflict)) return;
 
     const text = editorRef.current?.getText()?.trim();
     if (!text) return;
@@ -140,10 +142,16 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
           <div className="flex items-center gap-2">
             <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-400" />
             <span>
-              <strong>{generatingBy || 'A teammate'}</strong> triggered{' '}
-              <code className="rounded bg-indigo-500/20 px-1 py-0.5 text-indigo-200">
-                {generatingModel || 'AI Model'}
-              </code>
+              <strong>{generatingBy || 'A teammate'}</strong>{' '}
+              {generatingModel?.includes(' vs ') ? 'is comparing ' : 'triggered '}
+              {(generatingModel || 'AI Model').split(' vs ').map((modelLabel, index) => (
+                <React.Fragment key={index}>
+                  {index > 0 && <span className="px-1 text-indigo-300/70">vs</span>}
+                  <code className="rounded bg-indigo-500/20 px-1 py-0.5 text-indigo-200">
+                    {modelLabel}
+                  </code>
+                </React.Fragment>
+              ))}
               ...
             </span>
           </div>
@@ -162,6 +170,16 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       {!isGenerating && blockedReason && !isWhisperMode && (
         <div className="mb-3 flex items-start justify-between gap-3 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11px] leading-relaxed text-amber-300">
           <span>{blockedReason} Pick a Gemini model in the sidebar, or switch to Whisper.</span>
+        </div>
+      )}
+
+      {/* Same-model compare notice */}
+      {!isGenerating && compareConflict && !isWhisperMode && (
+        <div className="mb-3 flex items-start justify-between gap-3 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11px] leading-relaxed text-amber-300">
+          <span>
+            Compare mode has the same model on both sides ({modelA}), which only doubles the
+            cost. Pick a different model in the sidebar, or turn compare mode off.
+          </span>
         </div>
       )}
 
@@ -286,8 +304,11 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
               <button
                 type="button"
                 onClick={handleTrigger}
-                disabled={Boolean(blockedReason)}
-                title={blockedReason || undefined}
+                disabled={Boolean(blockedReason || compareConflict)}
+                title={
+                  blockedReason ||
+                  (compareConflict ? 'Model A and Model B are the same model' : undefined)
+                }
                 className="flex items-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-500 active:scale-95 transition shadow-lg shadow-indigo-600/30 disabled:cursor-not-allowed disabled:bg-indigo-600/50 disabled:shadow-none disabled:hover:bg-indigo-600/50 disabled:active:scale-100"
               >
                 <Play className="h-3.5 w-3.5 fill-current" />

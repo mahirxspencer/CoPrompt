@@ -98,6 +98,8 @@ export default function RoomPage() {
     generatingModel,
     viewedLeafId,
     isFollowingShared,
+    notice,
+    dismissNotice,
     updateConfig,
     sendMessage,
     runPrompt,
@@ -105,7 +107,10 @@ export default function RoomPage() {
     retryMessage,
     addMarginComment,
     resolveMarginComment,
+    deleteMessage,
+    deleteBranch,
     setActiveLeaf,
+    pickWinner,
     setViewedLeaf,
     returnToSharedBranch,
     clearHistory,
@@ -195,13 +200,18 @@ export default function RoomPage() {
             currentParticipant={participant}
             viewedLeafId={viewedLeafId}
             isFollowingShared={isFollowingShared}
+            notice={notice}
+            onDismissNotice={dismissNotice}
             onSelectLocalBranch={setViewedLeaf}
             onSyncBranchToAll={setActiveLeaf}
+            onPickWinner={pickWinner}
             onReturnToSharedBranch={returnToSharedBranch}
             onForkBranch={setViewedLeaf}
             onAddMarginComment={addMarginComment}
             onResolveMarginComment={resolveMarginComment}
             onRetryMessage={handleRetryMessage}
+            onDeleteMessage={deleteMessage}
+            onDeleteBranch={deleteBranch}
             onClearHistory={clearHistory}
             keyProvider={keyProvider}
           />
