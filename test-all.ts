@@ -15,6 +15,7 @@ import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import TestRenderer, { act } from 'react-test-renderer';
 import { NoticeBanner } from './src/components/NoticeBanner';
+import { Workspace } from './src/components/Workspace';
 import { useCoPromptRoom } from './src/hooks/useCoPromptRoom';
 import {
   NOTICE_DURATION_MS,
@@ -644,9 +645,27 @@ async function testNoticeReachesTheBanner(roomWsUrl: string) {
   function Harness() {
     const room = useCoPromptRoom(roomId, participant, { wsUrl: roomWsUrl });
     roomApi = room;
-    return React.createElement(NoticeBanner, {
+    return React.createElement(Workspace, {
+      messages: room.messages,
+      marginComments: room.marginComments,
+      config: room.config,
+      participants: room.participants,
+      currentParticipant: participant,
+      viewedLeafId: room.viewedLeafId,
+      isFollowingShared: room.isFollowingShared,
       notice: room.notice,
-      onDismiss: room.dismissNotice,
+      onDismissNotice: room.dismissNotice,
+      onSelectLocalBranch: room.setViewedLeaf,
+      onSyncBranchToAll: room.setActiveLeaf,
+      onPickWinner: room.pickWinner,
+      onReturnToSharedBranch: room.returnToSharedBranch,
+      onForkBranch: room.setViewedLeaf,
+      onAddMarginComment: room.addMarginComment,
+      onResolveMarginComment: room.resolveMarginComment,
+      onRetryMessage: () => {},
+      onDeleteMessage: room.deleteMessage,
+      onDeleteBranch: room.deleteBranch,
+      onClearHistory: room.clearHistory,
     });
   }
 
@@ -662,6 +681,7 @@ async function testNoticeReachesTheBanner(roomWsUrl: string) {
   }
 
   let renderer: ReturnType<typeof TestRenderer.create> | null = null;
+  const bannerNotice = () => renderer!.root.findByType(NoticeBanner).props.notice;
 
   try {
     await act(async () => {
@@ -719,16 +739,16 @@ async function testNoticeReachesTheBanner(roomWsUrl: string) {
     await act(async () => {
       roomApi!.deleteBranch(forkedAnswer.id);
     });
-    await flushUntil('refusal banner', () => roomApi?.notice === 'Bob is viewing that branch.');
+    await flushUntil('refusal banner', () => bannerNotice() === 'Bob is viewing that branch.');
     if (!JSON.stringify(renderer!.toJSON()).includes('Bob is viewing that branch.')) {
       throw new Error('The refusal did not render in the banner');
     }
 
-    const dismiss = renderer!.root.findByType('button');
+    const dismiss = renderer!.root.findByType(NoticeBanner).findByType('button');
     await act(async () => {
       dismiss.props.onClick();
     });
-    if (renderer!.toJSON() !== null) {
+    if (roomApi!.notice !== null || bannerNotice() !== null) {
       throw new Error('Dismiss did not clear the notice banner');
     }
 
@@ -747,7 +767,7 @@ async function testNoticeReachesTheBanner(roomWsUrl: string) {
       await act(async () => {
         await new Promise((resolve) => setTimeout(resolve, 100));
       });
-      if (roomApi!.notice === null && renderer!.toJSON() === null) {
+      if (roomApi!.notice === null && bannerNotice() === null) {
         cleared = true;
         break;
       }
