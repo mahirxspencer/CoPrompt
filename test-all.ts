@@ -110,77 +110,140 @@ async function until(label: string, check: () => boolean, timeoutMs = 15000): Pr
   throw new Error(`Timed out waiting for ${label}`);
 }
 
+interface RoomClientState {
+  messages: MessageNode[];
+  config: RoomConfig | null;
+  participants: Participant[];
+  refusals: string[];
+  isGenerating: boolean;
+}
+
+/** One socket test client: joins a room and keeps the streamed state it needs for assertions. */
+async function openRoomClient(roomWsUrl: string, roomId: string, participant: Participant) {
+  const ws = new WebSocket(roomWsUrl);
+  const state: RoomClientState = {
+    messages: [],
+    config: null,
+    participants: [],
+    refusals: [],
+    isGenerating: false,
+  };
+
+  ws.on('message', (raw) => {
+    const data = JSON.parse(raw.toString());
+    switch (data.type) {
+      case 'ROOM_STATE':
+        state.messages = data.messages;
+        state.config = data.config;
+        state.participants = data.participants;
+        state.isGenerating = data.isGenerating;
+        break;
+      case 'CONFIG_UPDATED':
+        state.config = data.config;
+        break;
+      case 'PARTICIPANTS_UPDATED':
+        state.participants = data.participants;
+        break;
+      case 'MESSAGE_ADDED':
+        if (!state.messages.some((m) => m.id === data.message.id)) {
+          state.messages = [...state.messages, data.message];
+        }
+        break;
+      case 'MESSAGE_RESET':
+        if (!state.messages.some((m) => m.id === data.message.id)) {
+          state.messages = [...state.messages, data.message];
+        } else {
+          state.messages = state.messages.map((m) =>
+            m.id === data.message.id ? data.message : m
+          );
+        }
+        break;
+      case 'STREAM_CHUNK':
+        state.messages = state.messages.map((m) =>
+          m.id === data.messageId ? { ...m, content: m.content + data.chunk } : m
+        );
+        break;
+      case 'STREAM_END':
+        state.messages = state.messages.map((m) =>
+          m.id === data.messageId
+            ? {
+                ...m,
+                content: data.fullContent,
+                isStreaming: false,
+                usage: data.usage ?? m.usage,
+                isDemo: data.isDemo ?? m.isDemo,
+              }
+            : m
+        );
+        break;
+      case 'STREAM_ERROR':
+        state.messages = state.messages.map((m) =>
+          m.id === data.messageId
+            ? {
+                ...m,
+                content: m.content ? `${m.content}\n\n⚠️ ${data.error}` : `⚠️ ${data.error}`,
+                isStreaming: false,
+              }
+            : m
+        );
+        break;
+      case 'GENERATION_STATUS':
+        state.isGenerating = data.isGenerating;
+        break;
+      case 'DELETE_REFUSED':
+        state.refusals.push(data.reason);
+        break;
+    }
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    ws.once('open', resolve);
+    ws.once('error', reject);
+  });
+
+  const send = (payload: Record<string, unknown>) => ws.send(JSON.stringify(payload));
+  send({ type: 'JOIN_ROOM', roomId, participant });
+  await until(`${participant.name} joined`, () => state.config !== null);
+
+  const clearRefusals = () => {
+    state.refusals.length = 0;
+  };
+
+  return { ws, state, send, clearRefusals };
+}
+
 // 12. Test fork branch creation and branch deletion end to end over the socket
 async function testBranchCreationAndDeletionOverWs(roomWsUrl: string) {
   console.log('\n--- 12. Testing Fork Branch Creation & Branch Deletion Over the Wire ---');
   const roomId = 'test-branch-wire-' + Date.now();
-
-  const ws = new WebSocket(roomWsUrl);
-  await new Promise<void>((res) => ws.once('open', res));
-
-  let messages: MessageNode[] = [];
-  let config: any = null;
-  let isGenerating = false;
-  let lastRefusal: string | null = null;
-  // Read through a call so TS does not narrow the variable to its initial null after the
-  // socket handler has assigned it in a closure.
-  const readRefusal = () => lastRefusal;
-
-  ws.on('message', (raw) => {
-    const data = JSON.parse(raw.toString());
-    if (data.type === 'ROOM_STATE') {
-      messages = data.messages;
-      config = data.config;
-      isGenerating = data.isGenerating;
-    } else if (data.type === 'CONFIG_UPDATED') {
-      config = data.config;
-    } else if (data.type === 'MESSAGE_ADDED') {
-      if (!messages.some((m) => m.id === data.message.id)) {
-        messages = [...messages, data.message];
-      }
-    } else if (data.type === 'STREAM_CHUNK') {
-      messages = messages.map((m) =>
-        m.id === data.messageId ? { ...m, content: m.content + data.chunk } : m
-      );
-    } else if (data.type === 'STREAM_END') {
-      messages = messages.map((m) =>
-        m.id === data.messageId
-          ? { ...m, content: data.fullContent, isStreaming: false }
-          : m
-      );
-    } else if (data.type === 'GENERATION_STATUS') {
-      isGenerating = data.isGenerating;
-    } else if (data.type === 'DELETE_REFUSED') {
-      lastRefusal = data.reason;
-    }
+  const { ws, state, send, clearRefusals } = await openRoomClient(roomWsUrl, roomId, {
+    clientId: 'user_a',
+    name: 'Alice',
+    color: '#3b82f6',
   });
-
-  const send = (payload: Record<string, unknown>) => ws.send(JSON.stringify(payload));
-  const finishedReplies = () => messages.filter((m) => m.role === 'assistant' && m.content.length > 0);
-
-  send({
-    type: 'JOIN_ROOM',
-    roomId,
-    participant: { clientId: 'user_a', name: 'Alice', color: '#3b82f6' },
-  });
-  await until('room join', () => config !== null);
+  const finishedReplies = () =>
+    state.messages.filter((m) => m.role === 'assistant' && m.content.length > 0);
+  const lastRefusal = () => state.refusals[state.refusals.length - 1];
 
   // First turn over the wire: prompt, streamed reply, head on the reply, one branch.
   send({ type: 'RUN_PROMPT', promptText: 'First prompt', activeLeafId: null });
   await until(
     'first answer',
-    () => !isGenerating && finishedReplies().length === 1 && messages.length === 2
+    () =>
+      !state.isGenerating &&
+      finishedReplies().length === 1 &&
+      state.messages.length === 2
   );
 
-  const firstPrompt = messages.find((m) => m.role === 'user');
-  const firstAnswer = messages.find((m) => m.role === 'assistant');
+  const firstPrompt = state.messages.find((m) => m.role === 'user');
+  const firstAnswer = state.messages.find((m) => m.role === 'assistant');
   if (!firstPrompt || !firstAnswer) {
     throw new Error('First turn did not produce a prompt and a reply');
   }
-  if (config.activeLeafId !== firstAnswer.id) {
-    throw new Error(`Head should sit on the first reply, got ${config.activeLeafId}`);
+  if (state.config?.activeLeafId !== firstAnswer.id) {
+    throw new Error(`Head should sit on the first reply, got ${state.config?.activeLeafId}`);
   }
-  if (getAllBranchLeaves(messages).length !== 1) {
+  if (getAllBranchLeaves(state.messages).length !== 1) {
     throw new Error('A single turn should be a single branch');
   }
 
@@ -188,11 +251,16 @@ async function testBranchCreationAndDeletionOverWs(roomWsUrl: string) {
   send({ type: 'RUN_PROMPT', promptText: 'Forked prompt', activeLeafId: firstPrompt.id });
   await until(
     'forked answer',
-    () => !isGenerating && finishedReplies().length === 2 && messages.length === 4
+    () =>
+      !state.isGenerating &&
+      finishedReplies().length === 2 &&
+      state.messages.length === 4
   );
 
-  const forkedPrompt = messages.find((m) => m.content === 'Forked prompt');
-  const forkedAnswer = messages.find((m) => m.role === 'assistant' && m.parentId === forkedPrompt?.id);
+  const forkedPrompt = state.messages.find((m) => m.content === 'Forked prompt');
+  const forkedAnswer = state.messages.find(
+    (m) => m.role === 'assistant' && m.parentId === forkedPrompt?.id
+  );
   if (!forkedPrompt || !forkedAnswer) {
     throw new Error('Fork run did not produce a prompt and a reply');
   }
@@ -201,46 +269,49 @@ async function testBranchCreationAndDeletionOverWs(roomWsUrl: string) {
       `Forked prompt attached to ${forkedPrompt.parentId}, expected the forked node ${firstPrompt.id}`
     );
   }
-  const leavesAfterFork = getAllBranchLeaves(messages);
+  const leavesAfterFork = getAllBranchLeaves(state.messages);
   if (leavesAfterFork.length !== 2) {
     throw new Error(`Fork should add a second branch, got ${leavesAfterFork.length}`);
   }
   if (!leavesAfterFork.some((leaf) => leaf.id === firstAnswer.id)) {
     throw new Error('The original branch tip disappeared when the fork was created');
   }
-  if (config.activeLeafId !== forkedAnswer.id) {
+  if (state.config?.activeLeafId !== forkedAnswer.id) {
     throw new Error('Running on a fork should move the head onto the new branch');
   }
   console.log('✅ Fork run attaches the prompt at the forked node and adds a second branch');
 
   // The new branch holds the head, so deleting it must be refused.
+  clearRefusals();
   send({ type: 'DELETE_BRANCH', leafId: forkedAnswer.id });
-  await until('head branch refusal', () => lastRefusal !== null);
-  if (!readRefusal()?.includes('room head')) {
-    throw new Error(`Head-branch refusal did not reach the client: ${readRefusal()}`);
+  await until('head branch refusal', () => state.refusals.length > 0);
+  if (!lastRefusal()?.includes('room head')) {
+    throw new Error(`Head-branch refusal did not reach the client: ${lastRefusal()}`);
   }
-  if (!messages.some((m) => m.id === forkedPrompt.id)) {
+  if (!state.messages.some((m) => m.id === forkedPrompt.id)) {
     throw new Error('Deleting the branch that holds the room head was allowed');
   }
   console.log('✅ Branch delete refuses the head branch and says why');
 
   // Move the room head back to the first branch, then delete the fork.
   send({ type: 'SET_ACTIVE_LEAF', leafId: firstAnswer.id });
-  await until('head move', () => config.activeLeafId === firstAnswer.id);
+  await until('head move', () => state.config?.activeLeafId === firstAnswer.id);
 
   send({ type: 'DELETE_BRANCH', leafId: forkedAnswer.id });
-  await until('branch delete', () => !messages.some((m) => m.id === forkedPrompt.id));
+  await until('branch delete', () => !state.messages.some((m) => m.id === forkedPrompt.id));
 
-  if (messages.length !== 2) {
-    throw new Error(`Branch delete left ${messages.length} messages, expected the first turn only`);
+  if (state.messages.length !== 2) {
+    throw new Error(
+      `Branch delete left ${state.messages.length} messages, expected the first turn only`
+    );
   }
-  const leavesAfterDelete = getAllBranchLeaves(messages);
+  const leavesAfterDelete = getAllBranchLeaves(state.messages);
   if (leavesAfterDelete.length !== 1 || leavesAfterDelete[0].id !== firstAnswer.id) {
     throw new Error(
       `Branch delete left tips ${JSON.stringify(leavesAfterDelete.map((m) => m.id))}`
     );
   }
-  if (config.activeLeafId !== firstAnswer.id) {
+  if (state.config?.activeLeafId !== firstAnswer.id) {
     throw new Error('Branch delete moved the head off the surviving branch');
   }
   console.log('✅ Branch delete removes the fork back to its parent and keeps the head branch');
@@ -248,7 +319,7 @@ async function testBranchCreationAndDeletionOverWs(roomWsUrl: string) {
   // The surviving branch is the whole conversation, so it is no longer deletable.
   send({ type: 'DELETE_BRANCH', leafId: firstAnswer.id });
   await sleep(400);
-  if (messages.length !== 2) {
+  if (state.messages.length !== 2) {
     throw new Error('Deleting the only remaining branch was allowed');
   }
   console.log('✅ Branch delete refuses the only remaining branch');
@@ -262,24 +333,24 @@ async function testBranchCreationAndDeletionOverWs(roomWsUrl: string) {
   await until(
     'same-model compare config',
     () =>
-      config?.modelA === sharedModel &&
-      config?.modelB === sharedModel &&
-      config?.compareMode === true
+      state.config?.modelA === sharedModel &&
+      state.config?.modelB === sharedModel &&
+      state.config?.compareMode === true
   );
 
-  const beforeSharedRun = messages.length;
-  const assistantsBefore = messages.filter((m) => m.role === 'assistant').length;
+  const beforeSharedRun = state.messages.length;
+  const assistantsBefore = state.messages.filter((m) => m.role === 'assistant').length;
   send({
     type: 'RUN_PROMPT',
     promptText: 'Same model on both sides',
-    activeLeafId: config.activeLeafId,
+    activeLeafId: state.config?.activeLeafId ?? null,
   });
   await until(
     'demoted compare run',
-    () => !isGenerating && messages.length === beforeSharedRun + 2
+    () => !state.isGenerating && state.messages.length === beforeSharedRun + 2
   );
 
-  const assistantsAfter = messages.filter((m) => m.role === 'assistant');
+  const assistantsAfter = state.messages.filter((m) => m.role === 'assistant');
   if (assistantsAfter.length !== assistantsBefore + 1) {
     throw new Error(
       `Same-model compare produced ${assistantsAfter.length - assistantsBefore} responses, expected 1`
@@ -289,17 +360,17 @@ async function testBranchCreationAndDeletionOverWs(roomWsUrl: string) {
   if (demotedReply.compareGroupId) {
     throw new Error('Same-model compare still produced a compare card');
   }
-  if (config.activeLeafId !== demotedReply.id) {
+  if (state.config?.activeLeafId !== demotedReply.id) {
     throw new Error('Demoted compare run did not move the head onto its single reply');
   }
   console.log('✅ Compare mode with the same model on both sides runs it once');
 
   // A delete aimed at a message that is already gone answers instead of failing silently.
-  lastRefusal = null;
+  clearRefusals();
   send({ type: 'DELETE_MESSAGE', messageId: 'msg_that_never_existed' });
-  await until('missing message refusal', () => lastRefusal !== null);
-  if (!readRefusal()?.includes('already gone')) {
-    throw new Error(`Missing-message delete did not report a reason: ${readRefusal()}`);
+  await until('missing message refusal', () => state.refusals.length > 0);
+  if (!lastRefusal()?.includes('already gone')) {
+    throw new Error(`Missing-message delete did not report a reason: ${lastRefusal()}`);
   }
   console.log('✅ A delete for a message that no longer exists reports back');
 
@@ -311,82 +382,16 @@ async function testTwoClientBranchDeleteRefusal(roomWsUrl: string) {
   console.log('\n--- 13. Testing Two-Client Branch Delete Refusal ---');
   const roomId = 'test-two-client-refusal-' + Date.now();
 
-  interface ClientState {
-    messages: MessageNode[];
-    config: RoomConfig | null;
-    participants: Participant[];
-    refusals: string[];
-    isGenerating: boolean;
-  }
-
-  async function openClient(clientId: string, name: string) {
-    const ws = new WebSocket(roomWsUrl);
-    const state: ClientState = {
-      messages: [],
-      config: null,
-      participants: [],
-      refusals: [],
-      isGenerating: false,
-    };
-
-    ws.on('message', (raw) => {
-      const data = JSON.parse(raw.toString());
-      switch (data.type) {
-        case 'ROOM_STATE':
-          state.messages = data.messages;
-          state.config = data.config;
-          state.participants = data.participants;
-          state.isGenerating = data.isGenerating;
-          break;
-        case 'CONFIG_UPDATED':
-          state.config = data.config;
-          break;
-        case 'PARTICIPANTS_UPDATED':
-          state.participants = data.participants;
-          break;
-        case 'MESSAGE_ADDED':
-          if (!state.messages.some((m) => m.id === data.message.id)) {
-            state.messages = [...state.messages, data.message];
-          }
-          break;
-        case 'STREAM_CHUNK':
-          state.messages = state.messages.map((m) =>
-            m.id === data.messageId ? { ...m, content: m.content + data.chunk } : m
-          );
-          break;
-        case 'STREAM_END':
-          state.messages = state.messages.map((m) =>
-            m.id === data.messageId
-              ? { ...m, content: data.fullContent, isStreaming: false }
-              : m
-          );
-          break;
-        case 'GENERATION_STATUS':
-          state.isGenerating = data.isGenerating;
-          break;
-        case 'DELETE_REFUSED':
-          state.refusals.push(data.reason);
-          break;
-      }
-    });
-
-    await new Promise<void>((resolve, reject) => {
-      ws.once('open', resolve);
-      ws.once('error', reject);
-    });
-    ws.send(
-      JSON.stringify({
-        type: 'JOIN_ROOM',
-        roomId,
-        participant: { clientId, name, color: '#3b82f6' },
-      })
-    );
-    await until(`${name} joined`, () => state.config !== null);
-    return { ws, state };
-  }
-
-  const alice = await openClient('two_a', 'Alice');
-  const bob = await openClient('two_b', 'Bob');
+  const alice = await openRoomClient(roomWsUrl, roomId, {
+    clientId: 'two_a',
+    name: 'Alice',
+    color: '#3b82f6',
+  });
+  const bob = await openRoomClient(roomWsUrl, roomId, {
+    clientId: 'two_b',
+    name: 'Bob',
+    color: '#22c55e',
+  });
 
   alice.ws.send(
     JSON.stringify({ type: 'RUN_PROMPT', promptText: 'Shared prompt', activeLeafId: null })
