@@ -46,6 +46,9 @@ const yjsWss = new WebSocketServer({ noServer: true });
 // WebSocket Server for CoPrompt Room State & LLM Broadcasting
 const copromptWss = new WebSocketServer({ noServer: true });
 
+// Sockets replaced by a newer connection for the same participant identity.
+const supersededSockets = new WeakSet<WebSocket>();
+
 server.on('upgrade', (req, socket, head) => {
   const host = req.headers.host || `localhost:${PORT}`;
   const url = new URL(req.url || '', `http://${host}`);
@@ -93,13 +96,29 @@ copromptWss.on('connection', (ws: WebSocket) => {
 
       switch (data.type) {
         case 'JOIN_ROOM': {
+          // A socket that has already been replaced may still deliver an in-flight
+          // JOIN; letting it through would take the identity back from the live tab.
+          if (supersededSockets.has(ws)) {
+            console.warn('[Server] Ignoring JOIN from a superseded connection');
+            return;
+          }
+          // The same socket can join again (another room or a new identity). Drop the
+          // old membership first so it does not linger as a ghost viewer.
+          if (
+            currentRoomId &&
+            currentClientId &&
+            (currentRoomId !== data.roomId || currentClientId !== data.participant.clientId)
+          ) {
+            roomManager.leaveRoom(currentRoomId, currentClientId, ws);
+          }
           currentRoomId = data.roomId;
           currentClientId = data.participant.clientId;
-          roomManager.joinRoom(currentRoomId, {
+          const replacedWs = roomManager.joinRoom(currentRoomId, {
             ws,
             participant: data.participant,
             roomId: currentRoomId,
           });
+          if (replacedWs) supersededSockets.add(replacedWs);
           break;
         }
 

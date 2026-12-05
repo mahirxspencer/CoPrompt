@@ -65,8 +65,9 @@ export class RoomManager {
     return room;
   }
 
-  public joinRoom(roomId: string, client: ConnectedClient): void {
+  public joinRoom(roomId: string, client: ConnectedClient): WebSocket | undefined {
     const room = this.getOrCreateRoom(roomId);
+    const previous = room.participants.get(client.participant.clientId);
     room.participants.set(client.participant.clientId, client);
 
     // Send initial ROOM_STATE to the joining client
@@ -86,9 +87,12 @@ export class RoomManager {
     // Broadcast updated participant list to everyone in the room
     this.broadcastParticipants(roomId);
     console.log(`[RoomManager] Participant ${client.participant.name} (${client.participant.clientId}) joined room ${roomId}`);
+    // The caller marks this socket as superseded; a late JOIN from it must not reclaim
+    // the identity from the connection that replaced it.
+    return previous && previous.ws !== client.ws ? previous.ws : undefined;
   }
 
-  public leaveRoom(roomId: string, clientId: string, ws?: WebSocket): void {
+  public leaveRoom(roomId: string, clientId: string, ws: WebSocket): void {
     const room = this.rooms.get(roomId);
     if (!room) return;
 
@@ -97,7 +101,7 @@ export class RoomManager {
     // A reload joins again with the same clientId before the old socket's close event
     // arrives. Removing by ID alone would delete the replacement and make the new tab
     // deaf; only the connection that still owns the identity may leave it.
-    if (ws && client.ws !== ws) return;
+    if (client.ws !== ws) return;
 
     room.participants.delete(clientId);
     console.log(`[RoomManager] Participant ${clientId} left room ${roomId}`);

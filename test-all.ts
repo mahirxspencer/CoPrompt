@@ -880,7 +880,48 @@ async function testReloadedSocketTakesOver(roomWsUrl: string) {
     color: '#8b5cf6',
   };
 
-  async function connect(who: Participant) {
+  // The ownership rules are deterministic at the manager level; the socket test below
+  // proves the server actually routes JOINs and closes through them.
+  const identityRoomId = 'test-identity-rules-' + Date.now();
+  const makeSocket = () =>
+    ({ readyState: 1, send: () => {} } as unknown as WebSocket);
+  const staleSocket = makeSocket();
+  const ownerSocket = makeSocket();
+  const identityParticipant: Participant = {
+    clientId: 'same_identity',
+    name: 'Same',
+    color: '#3b82f6',
+  };
+  roomManager.joinRoom(identityRoomId, {
+    ws: staleSocket,
+    participant: identityParticipant,
+    roomId: identityRoomId,
+  });
+  const replacedSocket = roomManager.joinRoom(identityRoomId, {
+    ws: ownerSocket,
+    participant: identityParticipant,
+    roomId: identityRoomId,
+  });
+  if (replacedSocket !== staleSocket) {
+    throw new Error('A replacement join did not report the superseded socket');
+  }
+  if (!roomManager.isCurrentConnection(identityRoomId, 'same_identity', ownerSocket)) {
+    throw new Error('The replacement socket did not become the identity owner');
+  }
+  if (roomManager.isCurrentConnection(identityRoomId, 'same_identity', staleSocket)) {
+    throw new Error('The superseded socket still owned the identity');
+  }
+  roomManager.leaveRoom(identityRoomId, 'same_identity', staleSocket);
+  if (!roomManager.getOrCreateRoom(identityRoomId).participants.has('same_identity')) {
+    throw new Error('A stale close removed the replacement owner');
+  }
+  roomManager.leaveRoom(identityRoomId, 'same_identity', ownerSocket);
+  if (roomManager.getOrCreateRoom(identityRoomId).participants.has('same_identity')) {
+    throw new Error('The owner close did not remove the participant');
+  }
+  console.log('✅ Connection ownership follows the socket, and an owner still leaves normally');
+
+  async function connect(who: Participant, targetRoomId = roomId) {
     const ws = new WebSocket(roomWsUrl);
     const messages: any[] = [];
     ws.on('message', (raw) => messages.push(JSON.parse(raw.toString())));
@@ -888,7 +929,7 @@ async function testReloadedSocketTakesOver(roomWsUrl: string) {
       ws.once('open', resolve);
       ws.once('error', reject);
     });
-    ws.send(JSON.stringify({ type: 'JOIN_ROOM', roomId, participant: who }));
+    ws.send(JSON.stringify({ type: 'JOIN_ROOM', roomId: targetRoomId, participant: who }));
     await until('reloaded client to join', () =>
       messages.some((m) => m.type === 'ROOM_STATE')
     );
@@ -898,9 +939,12 @@ async function testReloadedSocketTakesOver(roomWsUrl: string) {
   const beforeReload = await connect(participant);
   const afterReload = await connect(participant);
 
-  // Both sockets claim one identity; only the newer one may mutate the room.
+  // Both sockets claim one identity; only the newer one may mutate the room. A late
+  // JOIN from the superseded socket must not take the identity back.
   beforeReload.messages.length = 0;
   afterReload.messages.length = 0;
+  beforeReload.ws.send(JSON.stringify({ type: 'JOIN_ROOM', roomId, participant }));
+  await sleep(200);
   beforeReload.ws.send(
     JSON.stringify({
       type: 'SEND_MESSAGE',
@@ -960,9 +1004,51 @@ async function testReloadedSocketTakesOver(roomWsUrl: string) {
     throw new Error('The replacement socket was not actually in the room');
   }
 
-  observer.ws.close();
+  // The replacement is the owner, so its own close must still be seen by the room.
+  observer.messages.length = 0;
   afterReload.ws.close();
-  console.log('✅ A reloaded socket ignores the old connection and survives its close');
+  await until('the observer to see the owner leave', () =>
+    observer.messages.some(
+      (m) =>
+        m.type === 'PARTICIPANTS_UPDATED' &&
+        !m.participants.some((p: Participant) => p.clientId === participant.clientId)
+    )
+  );
+  observer.ws.close();
+
+  // Joining another room from the same socket must drop the old membership, not leave
+  // a ghost participant viewing the old room forever.
+  const oldRoomId = 'test-rejoin-old-' + Date.now();
+  const newRoomId = 'test-rejoin-new-' + Date.now();
+  const moverParticipant: Participant = {
+    clientId: 'room_mover',
+    name: 'Mover',
+    color: '#f59e0b',
+  };
+  const mover = await connect(moverParticipant, oldRoomId);
+  const watcher = await connect(
+    { clientId: 'room_watcher', name: 'Watcher', color: '#10b981' },
+    oldRoomId
+  );
+  watcher.messages.length = 0;
+  mover.ws.send(JSON.stringify({ type: 'JOIN_ROOM', roomId: newRoomId, participant: moverParticipant }));
+  await until('the old room to drop the moving participant', () =>
+    watcher.messages.some(
+      (m) =>
+        m.type === 'PARTICIPANTS_UPDATED' &&
+        !m.participants.some((p: Participant) => p.clientId === moverParticipant.clientId)
+    )
+  );
+  await until('the moving socket to receive the new room', () =>
+    mover.messages.some((m) => m.type === 'ROOM_STATE' && m.roomId === newRoomId)
+  );
+  watcher.ws.close();
+  mover.ws.close();
+
+  console.log(
+    '✅ A reloaded socket ignores the old connection and survives its close'
+  );
+  console.log('✅ A socket that joins a new room leaves no ghost participant behind');
 }
 
 // 16. Test the socket client's stream-error handling without a socket
