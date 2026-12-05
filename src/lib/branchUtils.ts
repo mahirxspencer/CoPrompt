@@ -186,7 +186,9 @@ export function checkBranchDelete(
   messages: MessageNode[],
   leafId: string,
   activeLeafId: string | null,
-  viewers: Array<{ name: string; leafId?: string | null }> = []
+  viewers: Array<{ name: string; leafId?: string | null }> = [],
+  /** Callers checking every leaf can pass the tip set instead of rescanning per call. */
+  knownTips?: Set<string>
 ): { removed: Set<string> } | { refusal: string } {
   const leaf = messages.find((m) => m.id === leafId);
   if (!leaf || leaf.role === 'whisper') {
@@ -195,8 +197,10 @@ export function checkBranchDelete(
 
   // A stale chip can name a node that has since grown children. Its subtree now reaches
   // the newer tips, so only a current tip is a branch.
-  const tips = getAllBranchLeaves(messages);
-  if (!tips.some((tip) => tip.id === leafId)) {
+  const isTip = knownTips
+    ? knownTips.has(leafId)
+    : getAllBranchLeaves(messages).some((tip) => tip.id === leafId);
+  if (!isTip) {
     return { refusal: 'That branch changed since it was picked; choose it again.' };
   }
 
@@ -223,6 +227,26 @@ export function checkBranchDelete(
   }
 
   return { removed };
+}
+
+/**
+ * Which current tips the trash should be offered for, in one pass over the leaves. Same
+ * policy as the server; precomputing the tip set keeps the strip cheap during streaming.
+ */
+export function getDeletableBranchIds(
+  messages: MessageNode[],
+  activeLeafId: string | null,
+  viewers: Array<{ name: string; leafId?: string | null }> = []
+): Set<string> {
+  const tips = getAllBranchLeaves(messages);
+  const tipIds = new Set(tips.map((tip) => tip.id));
+  const deletable = new Set<string>();
+  for (const tip of tips) {
+    if ('removed' in checkBranchDelete(messages, tip.id, activeLeafId, viewers, tipIds)) {
+      deletable.add(tip.id);
+    }
+  }
+  return deletable;
 }
 
 /**

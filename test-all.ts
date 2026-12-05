@@ -8,6 +8,7 @@ import {
   getActiveBranchPath,
   getAllBranchLeaves,
   getSubtreeSizes,
+  getDeletableBranchIds,
 } from './src/lib/branchUtils';
 import { MessageNode, MarginComment } from './src/types/room';
 import { roomManager } from './server/roomManager';
@@ -1421,6 +1422,18 @@ async function testTurnDeletion() {
   if (normalizedHead !== rightLeaf.id) {
     throw new Error(
       `Syncing to a fork point should resolve to the newest tip ${rightLeaf.id}, got ${normalizedHead}`
+    );
+  }
+
+  // The same helper the branch strip uses offers the side branch and not the head branch.
+  const preDeleteRoom = roomManager.getOrCreateRoom(branchRoomId);
+  const deletableIds = getDeletableBranchIds(
+    preDeleteRoom.messages,
+    preDeleteRoom.config.activeLeafId
+  );
+  if (!deletableIds.has(leftLeaf.id) || deletableIds.has(rightLeaf.id)) {
+    throw new Error(
+      `Branch strip eligibility is wrong: ${JSON.stringify(Array.from(deletableIds))}`
     );
   }
 
