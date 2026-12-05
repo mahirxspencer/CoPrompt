@@ -12,6 +12,7 @@ import {
   TokenUsage
 } from '../src/types/room';
 import { persistence } from './persistence';
+import { yjsPersistence } from './yjsPersistence';
 import { DEFAULT_CONFIG } from '../src/lib/constants';
 import {
   checkBranchDelete,
@@ -101,6 +102,20 @@ export class RoomManager {
       this.sendToClient(connectedClient.ws, {
         type: 'DELETE_REFUSED',
         reason: recoveryNotice,
+      });
+    }
+    if (this.saveFailureNotified.has(roomId)) {
+      this.sendToClient(connectedClient.ws, {
+        type: 'DELETE_REFUSED',
+        reason:
+          'Changes to this room cannot be saved. Its previous file is the only copy; stop the server and recover it in data/rooms.',
+      });
+    }
+    const promptNotice = yjsPersistence.getRecoveryNotice(`coprompt-room-${roomId}`);
+    if (promptNotice) {
+      this.sendToClient(connectedClient.ws, {
+        type: 'DELETE_REFUSED',
+        reason: promptNotice,
       });
     }
 

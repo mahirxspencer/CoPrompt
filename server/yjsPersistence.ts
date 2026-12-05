@@ -20,6 +20,13 @@ type PersistEntry = {
 class YjsPersistence {
   private entries: Map<string, PersistEntry> = new Map();
   private docs: Map<string, Y.Doc> = new Map();
+  /** Corrupt documents we could not move aside; never overwrite the only copy. */
+  private protectedDocs = new Set<string>();
+  private recoveryNotices = new Map<string, string>();
+
+  public getRecoveryNotice(docName: string): string | undefined {
+    return this.recoveryNotices.get(docName);
+  }
 
   constructor() {
     try {
@@ -50,6 +57,27 @@ class YjsPersistence {
       }
     } catch (err) {
       console.error(`[YjsPersistence] Failed to restore doc "${docName}":`, err);
+      // Do not let the next debounced write replace the only copy of a document we
+      // could not read. Preserve it before starting the fresh doc that is now bound.
+      try {
+        const backupPath = `${sourcePath}.corrupt-${Date.now()}`;
+        fs.renameSync(sourcePath, backupPath);
+        this.recoveryNotices.set(
+          docName,
+          `The shared prompt document could not be read. A backup was preserved as ${path.basename(backupPath)}; it started fresh.`
+        );
+        console.error(`[YjsPersistence] Preserved the unreadable doc at ${backupPath}`);
+      } catch (backupErr) {
+        this.protectedDocs.add(sourcePath);
+        this.recoveryNotices.set(
+          docName,
+          'The shared prompt document is unreadable and could not be backed up. Saving is paused to protect it; stop the server and recover the file in data/ydocs.'
+        );
+        console.error(
+          `[YjsPersistence] Could not preserve the unreadable doc at ${sourcePath}:`,
+          backupErr
+        );
+      }
     }
 
     ydoc.on('update', () => this.scheduleWrite(docName));
@@ -86,12 +114,40 @@ class YjsPersistence {
     }
 
     const filePath = this.getFilePath(docName);
+    if (this.protectedDocs.has(filePath)) {
+      console.error(
+        `[YjsPersistence] Refusing to save doc "${docName}": its previous file is still the only copy.`
+      );
+      return;
+    }
     const tmpPath = `${filePath}.tmp`;
 
     try {
-      fs.writeFileSync(tmpPath, Buffer.from(Y.encodeStateAsUpdate(doc)));
+      // Match room JSON: a crash must not leave a truncated shared prompt.
+      const fd = fs.openSync(tmpPath, 'w');
+      try {
+        fs.writeFileSync(fd, Buffer.from(Y.encodeStateAsUpdate(doc)));
+        fs.fsyncSync(fd);
+      } finally {
+        fs.closeSync(fd);
+      }
       fs.renameSync(tmpPath, filePath);
+      try {
+        const dirFd = fs.openSync(DOCS_DIR, 'r');
+        try {
+          fs.fsyncSync(dirFd);
+        } finally {
+          fs.closeSync(dirFd);
+        }
+      } catch {
+        // Directory fsync is unsupported on some platforms.
+      }
     } catch (err) {
+      try {
+        if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+      } catch {
+        // best-effort cleanup; the previous document is still intact
+      }
       console.error(`[YjsPersistence] Failed to save doc "${docName}":`, err);
     }
   }
