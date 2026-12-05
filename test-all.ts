@@ -1836,6 +1836,43 @@ async function testYjsPersistenceRoundTrip() {
   } catch {
     // best-effort cleanup
   }
+
+  // Yjs docs use the same collision-free naming: two distinct room IDs must not share
+  // a shared-prompt document.
+  const collisionBase = 'coprompt-room-collision-' + Date.now();
+  const slashDocName = `${collisionBase}-a/b`;
+  const spaceDocName = `${collisionBase}-a b`;
+  const docsBeforeCollision = new Set(fs.readdirSync(DATA_YDOCS_DIR));
+  const slashDoc = new Y.Doc();
+  const spaceDoc = new Y.Doc();
+  yjsPersistence.bindState(slashDocName, slashDoc);
+  yjsPersistence.bindState(spaceDocName, spaceDoc);
+  slashDoc.getText('systemPrompt').insert(0, 'slash doc');
+  spaceDoc.getText('systemPrompt').insert(0, 'space doc');
+  yjsPersistence.flushAll();
+
+  const slashRestored = new Y.Doc();
+  const spaceRestored = new Y.Doc();
+  yjsPersistence.bindState(slashDocName, slashRestored);
+  yjsPersistence.bindState(spaceDocName, spaceRestored);
+  if (slashRestored.getText('systemPrompt').toString() !== 'slash doc') {
+    throw new Error('A colliding Yjs doc name overwrote the slash doc');
+  }
+  if (spaceRestored.getText('systemPrompt').toString() !== 'space doc') {
+    throw new Error('A colliding Yjs doc name overwrote the space doc');
+  }
+  const collisionDocs = fs
+    .readdirSync(DATA_YDOCS_DIR)
+    .filter((file) => !docsBeforeCollision.has(file));
+  if (collisionDocs.length !== 2) {
+    throw new Error(`Distinct Yjs doc names resolved to ${collisionDocs.length} file(s)`);
+  }
+  for (const file of collisionDocs) fs.unlinkSync(path.join(DATA_YDOCS_DIR, file));
+  slashDoc.destroy();
+  spaceDoc.destroy();
+  slashRestored.destroy();
+  spaceRestored.destroy();
+  console.log('✅ Distinct room IDs keep separate Yjs documents');
 }
 
 // 7. Test interrupted-stream recovery, in-place retry, and room-file safety
@@ -1940,7 +1977,41 @@ async function testInterruptedStreamRecovery() {
     throw new Error('An unpreservable room was overwritten by a fresh save');
   }
   fs.unlinkSync(blockedPath);
+
+  // Distinct room IDs must never share a file, even when they sanitize the same way.
+  const collisionBase = 'test-id-collision-' + Date.now();
+  const slashRoomId = `${collisionBase}-a/b`;
+  const spaceRoomId = `${collisionBase}-a b`;
+  const roomsBeforeCollision = new Set(fs.readdirSync(DATA_ROOMS_DIR));
+  persistence.saveRoom(
+    slashRoomId,
+    { ...DEFAULT_CONFIG },
+    [{ ...oldMessage, id: 'msg_slash_room', content: 'slash room' }],
+    []
+  );
+  persistence.saveRoom(
+    spaceRoomId,
+    { ...DEFAULT_CONFIG },
+    [{ ...oldMessage, id: 'msg_space_room', content: 'space room' }],
+    []
+  );
+  const slashLoaded = persistence.loadRoom(slashRoomId);
+  const spaceLoaded = persistence.loadRoom(spaceRoomId);
+  if (slashLoaded.messages[0]?.content !== 'slash room') {
+    throw new Error('A colliding room ID overwrote the slash room');
+  }
+  if (spaceLoaded.messages[0]?.content !== 'space room') {
+    throw new Error('A colliding room ID overwrote the space room');
+  }
+  const collisionFiles = fs
+    .readdirSync(DATA_ROOMS_DIR)
+    .filter((file) => !roomsBeforeCollision.has(file));
+  if (collisionFiles.length !== 2) {
+    throw new Error(`Distinct room IDs resolved to ${collisionFiles.length} file(s)`);
+  }
+  for (const file of collisionFiles) fs.unlinkSync(path.join(DATA_ROOMS_DIR, file));
   console.log('✅ Failed saves keep the old room, and unreadable rooms are preserved');
+  console.log('✅ Distinct room IDs resolve to distinct room files');
 
   // A room persisted mid-stream must not restore a message stuck in streaming state
   const interruptedRoomId = 'test-interrupt-' + Date.now();
