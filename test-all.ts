@@ -614,41 +614,24 @@ async function testNoticeBannerAndDismissal() {
   console.log('✅ The banner renders the refusal with a dismiss control and nothing when idle');
 }
 
-// 15. Test DELETE_REFUSED flowing through the real hook into the banner and dismissal
-async function testNoticeReachesTheBanner() {
-  console.log('\n--- 15. Testing DELETE_REFUSED Reaches the Banner ---');
+// 15. Test a real server refusal flowing through the mounted hook into the banner
+async function testNoticeReachesTheBanner(roomWsUrl: string) {
+  console.log('\n--- 15. Testing a Real Refusal Reaches the Mounted Banner ---');
+  const roomId = 'test-notice-real-' + Date.now();
 
-  class FakeWebSocket {
-    static readonly OPEN = 1;
-    static instances: FakeWebSocket[] = [];
-
-    readyState = FakeWebSocket.OPEN;
-    onopen: (() => void) | null = null;
-    onmessage: ((event: { data: string }) => void) | null = null;
-    onclose: (() => void) | null = null;
-    onerror: ((error: unknown) => void) | null = null;
-    sent: string[] = [];
-
-    constructor(readonly url: string) {
-      FakeWebSocket.instances.push(this);
-    }
-
-    send(data: string) {
-      this.sent.push(data);
-    }
-
-    close() {
-      this.readyState = 3;
-    }
-  }
+  const builder = await openRoomClient(roomWsUrl, roomId, {
+    clientId: 'notice_builder',
+    name: 'Bob',
+    color: '#22c55e',
+  });
 
   const globalObj = globalThis as unknown as {
-    WebSocket: unknown;
+    WebSocket?: unknown;
     IS_REACT_ACT_ENVIRONMENT?: boolean;
   };
   const originalWebSocket = globalObj.WebSocket;
   const originalActFlag = globalObj.IS_REACT_ACT_ENVIRONMENT;
-  globalObj.WebSocket = FakeWebSocket;
+  globalObj.WebSocket = WebSocket;
   globalObj.IS_REACT_ACT_ENVIRONMENT = true;
 
   const participant: Participant = {
@@ -656,13 +639,26 @@ async function testNoticeReachesTheBanner() {
     name: 'Alice',
     color: '#3b82f6',
   };
+  let roomApi: ReturnType<typeof useCoPromptRoom> | null = null;
 
   function Harness() {
-    const room = useCoPromptRoom('notice-integration-room', participant);
+    const room = useCoPromptRoom(roomId, participant, { wsUrl: roomWsUrl });
+    roomApi = room;
     return React.createElement(NoticeBanner, {
       notice: room.notice,
       onDismiss: room.dismissNotice,
     });
+  }
+
+  async function flushUntil(label: string, check: () => boolean, timeoutMs = 15000) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      });
+      if (check()) return;
+    }
+    throw new Error(`Timed out waiting for ${label}`);
   }
 
   let renderer: ReturnType<typeof TestRenderer.create> | null = null;
@@ -671,22 +667,61 @@ async function testNoticeReachesTheBanner() {
     await act(async () => {
       renderer = TestRenderer.create(React.createElement(Harness));
     });
+    await flushUntil('mounted hook to join', () => Boolean(roomApi?.connected));
 
-    const socket = FakeWebSocket.instances[0];
-    if (!socket) throw new Error('The hook did not open a socket');
+    builder.send({ type: 'RUN_PROMPT', promptText: 'Shared notice prompt', activeLeafId: null });
+    await until('shared notice turn', () => {
+      const reply = builder.state.messages.find((m) => m.role === 'assistant');
+      return (
+        !builder.state.isGenerating &&
+        builder.state.messages.length === 2 &&
+        Boolean(reply) &&
+        builder.isCleanReply(reply!)
+      );
+    });
+    const sharedPrompt = builder.state.messages.find((m) => m.role === 'user');
+    const sharedAnswer = builder.state.messages.find((m) => m.role === 'assistant');
+    if (!sharedPrompt || !sharedAnswer) throw new Error('Shared notice turn was not created');
+
+    builder.send({
+      type: 'RUN_PROMPT',
+      promptText: 'Forked notice prompt',
+      activeLeafId: sharedPrompt.id,
+    });
+    await until(
+      'forked notice turn',
+      () =>
+        !builder.state.isGenerating &&
+        builder.state.messages.length === 4 &&
+        builder.state.messages.filter(builder.isCleanReply).length === 2
+    );
+    const forkedPrompt = builder.state.messages.find((m) => m.content === 'Forked notice prompt');
+    const forkedAnswer = builder.state.messages.find(
+      (m) => m.role === 'assistant' && m.parentId === forkedPrompt?.id
+    );
+    if (!forkedPrompt || !forkedAnswer) throw new Error('Forked notice turn was not created');
+
+    builder.send({ type: 'SET_ACTIVE_LEAF', leafId: sharedAnswer.id });
+    await until(
+      'room head on the shared turn',
+      () => builder.state.config?.activeLeafId === sharedAnswer.id
+    );
+
+    builder.send({ type: 'SET_VIEWED_LEAF', leafId: forkedAnswer.id });
+    await until(
+      'builder viewing the fork',
+      () =>
+        builder.state.participants.some(
+          (p) => p.clientId === 'notice_builder' && p.viewedLeafId === forkedAnswer.id
+        )
+    );
 
     await act(async () => {
-      socket.onopen?.();
-      socket.onmessage?.({
-        data: JSON.stringify({
-          type: 'DELETE_REFUSED',
-          reason: 'Bob is viewing that branch.',
-        }),
-      });
+      roomApi!.deleteBranch(forkedAnswer.id);
     });
-
-    if (renderer!.root.findByType(NoticeBanner).props.notice !== 'Bob is viewing that branch.') {
-      throw new Error('DELETE_REFUSED did not reach the notice banner');
+    await flushUntil('refusal banner', () => roomApi?.notice === 'Bob is viewing that branch.');
+    if (!JSON.stringify(renderer!.toJSON()).includes('Bob is viewing that branch.')) {
+      throw new Error('The refusal did not render in the banner');
     }
 
     const dismiss = renderer!.root.findByType('button');
@@ -698,34 +733,42 @@ async function testNoticeReachesTheBanner() {
     }
 
     await act(async () => {
-      socket.onmessage?.({
-        data: JSON.stringify({
-          type: 'DELETE_REFUSED',
-          reason: 'The room head moved.',
-        }),
-      });
+      roomApi!.deleteBranch(forkedAnswer.id);
     });
-    if (renderer!.toJSON() === null) {
-      throw new Error('A second refusal did not show a new notice');
-    }
+    await flushUntil(
+      'second refusal banner',
+      () => roomApi!.notice === 'Bob is viewing that branch.'
+    );
+    const secondNotice = roomApi!.notice;
 
     let cleared = false;
     const deadline = Date.now() + 8000;
     while (Date.now() < deadline) {
-      // Let the hook's timer run, then flush the state it produced before checking.
       await act(async () => {
         await new Promise((resolve) => setTimeout(resolve, 100));
       });
-      if (renderer!.toJSON() === null) {
+      if (roomApi!.notice === null && renderer!.toJSON() === null) {
         cleared = true;
         break;
       }
     }
-    if (!cleared) {
-      throw new Error('The notice did not clear itself after its lifetime');
+    if (!cleared) throw new Error('The notice did not clear itself after its lifetime');
+    if (!builder.state.messages.some((m) => m.id === forkedPrompt.id)) {
+      throw new Error(
+        `The refused branch was deleted despite the viewer: ${JSON.stringify({
+          secondNotice,
+          head: builder.state.config?.activeLeafId,
+          participants: builder.state.participants,
+          messages: builder.state.messages.map((m) => ({
+            id: m.id,
+            role: m.role,
+            content: m.content.slice(0, 24),
+          })),
+        })}`
+      );
     }
 
-    console.log('✅ DELETE_REFUSED reaches the banner, Dismiss clears it, and it times out');
+    console.log('✅ A real refusal reaches the mounted banner, Dismiss clears it, and it times out');
   } finally {
     try {
       if (renderer) {
@@ -734,6 +777,7 @@ async function testNoticeReachesTheBanner() {
         });
       }
     } finally {
+      builder.ws.close();
       globalObj.WebSocket = originalWebSocket;
       globalObj.IS_REACT_ACT_ENVIRONMENT = originalActFlag;
     }
@@ -840,7 +884,7 @@ async function main() {
     await testBranchCreationAndDeletionOverWs(roomWsUrl);
     await testTwoClientBranchDeleteRefusal(roomWsUrl);
     await testNoticeBannerAndDismissal();
-    await testNoticeReachesTheBanner();
+    await testNoticeReachesTheBanner(roomWsUrl);
     testSocketClientStreamErrors();
   } catch (err) {
     testError = err;
