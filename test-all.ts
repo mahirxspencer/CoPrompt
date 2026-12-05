@@ -1868,6 +1868,29 @@ async function testYjsPersistenceRoundTrip() {
     throw new Error(`Distinct Yjs doc names resolved to ${collisionDocs.length} file(s)`);
   }
   for (const file of collisionDocs) fs.unlinkSync(path.join(DATA_YDOCS_DIR, file));
+
+  // A legacy sanitized Yjs name cannot prove which room it belongs to, so an unsafe
+  // ID must not read a canonical doc that sanitizes to the same name.
+  const legacyCanonicalDoc = `coprompt-room-legacy-${Date.now()}_x`;
+  const legacyUnsafeDoc = legacyCanonicalDoc.replace('_x', ' x');
+  const legacyCanonicalFile = path.join(DATA_YDOCS_DIR, `${legacyCanonicalDoc}.bin`);
+  const canonicalDoc = new Y.Doc();
+  yjsPersistence.bindState(legacyCanonicalDoc, canonicalDoc);
+  canonicalDoc.getText('systemPrompt').insert(0, 'canonical only');
+  yjsPersistence.flushAll();
+  const unsafeDoc = new Y.Doc();
+  yjsPersistence.bindState(legacyUnsafeDoc, unsafeDoc);
+  if (unsafeDoc.getText('systemPrompt').toString() !== '') {
+    throw new Error('An unsafe Yjs doc name read a canonical room document');
+  }
+  canonicalDoc.destroy();
+  unsafeDoc.destroy();
+  try {
+    fs.unlinkSync(legacyCanonicalFile);
+  } catch {
+    // best-effort cleanup
+  }
+
   slashDoc.destroy();
   spaceDoc.destroy();
   slashRestored.destroy();
@@ -2010,8 +2033,68 @@ async function testInterruptedStreamRecovery() {
     throw new Error(`Distinct room IDs resolved to ${collisionFiles.length} file(s)`);
   }
   for (const file of collisionFiles) fs.unlinkSync(path.join(DATA_ROOMS_DIR, file));
+
+  // A legacy sanitized file may only be read when its stored id proves ownership.
+  const legacyBefore = new Set(fs.readdirSync(DATA_ROOMS_DIR));
+  const legacyCanonicalId = `test-legacy-${Date.now()}_x`;
+  const legacyCanonicalPath = path.join(DATA_ROOMS_DIR, `${legacyCanonicalId}.json`);
+  persistence.saveRoom(
+    legacyCanonicalId,
+    { ...DEFAULT_CONFIG },
+    [{ ...oldMessage, id: 'msg_legacy_canonical', content: 'canonical room' }],
+    []
+  );
+  const unsafeLookalike = legacyCanonicalId.replace('_x', ' x');
+  const unsafeRead = persistence.loadRoom(unsafeLookalike);
+  if (unsafeRead.messages.length !== 0) {
+    throw new Error('An unsafe room read a canonical room through a legacy path');
+  }
+  if (persistence.loadRoom(legacyCanonicalId).messages[0]?.content !== 'canonical room') {
+    throw new Error('The canonical room was disturbed by an unsafe legacy lookup');
+  }
+  const canonicalBackups = fs
+    .readdirSync(DATA_ROOMS_DIR)
+    .filter((file) => file.startsWith(`${legacyCanonicalId}.json.corrupt-`));
+  if (canonicalBackups.length > 0) {
+    throw new Error('An unsafe lookup backed up a canonical room file');
+  }
+
+  // A genuine legacy unsafe room stores its own id and still migrates on save.
+  const genuineId = `test-legacy-genuine-${Date.now()} a/b`;
+  const genuineLegacyPath = path.join(
+    DATA_ROOMS_DIR,
+    `${genuineId.replace(/[^a-zA-Z0-9_-]/g, '_')}.json`
+  );
+  fs.writeFileSync(
+    genuineLegacyPath,
+    JSON.stringify({
+      id: genuineId,
+      config: DEFAULT_CONFIG,
+      messages: [{ ...oldMessage, id: 'msg_genuine_legacy', content: 'genuine legacy' }],
+      marginComments: [],
+    }),
+    'utf-8'
+  );
+  if (persistence.loadRoom(genuineId).messages[0]?.content !== 'genuine legacy') {
+    throw new Error('A genuine legacy room was not read');
+  }
+  persistence.saveRoom(
+    genuineId,
+    { ...DEFAULT_CONFIG },
+    [{ ...oldMessage, id: 'msg_genuine_migrated', content: 'migrated legacy' }],
+    []
+  );
+  if (persistence.loadRoom(genuineId).messages[0]?.content !== 'migrated legacy') {
+    throw new Error('A genuine legacy room did not migrate to its hashed path');
+  }
+  fs.unlinkSync(legacyCanonicalPath);
+  fs.unlinkSync(genuineLegacyPath);
+  for (const file of fs.readdirSync(DATA_ROOMS_DIR)) {
+    if (!legacyBefore.has(file)) fs.unlinkSync(path.join(DATA_ROOMS_DIR, file));
+  }
   console.log('✅ Failed saves keep the old room, and unreadable rooms are preserved');
   console.log('✅ Distinct room IDs resolve to distinct room files');
+  console.log('✅ Legacy room files are read only when their stored id matches');
 
   // A room persisted mid-stream must not restore a message stuck in streaming state
   const interruptedRoomId = 'test-interrupt-' + Date.now();

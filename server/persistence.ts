@@ -35,15 +35,35 @@ export class Persistence {
   public loadRoom(roomId: string): RoomData {
     const filePath = this.getFilePath(roomId);
     const legacyPath = this.getLegacyFilePath(roomId);
-    const sourcePath = fs.existsSync(filePath)
-      ? filePath
-      : legacyPath !== filePath && fs.existsSync(legacyPath)
-        ? legacyPath
-        : null;
+    let sourcePath: string | null = null;
+    if (fs.existsSync(filePath)) {
+      sourcePath = filePath;
+    } else if (legacyPath !== filePath && fs.existsSync(legacyPath)) {
+      // A legacy sanitized filename is ambiguous: a/b and a b both became a_b.
+      // Only accept it when the file itself names this room; malformed ambiguity is
+      // left untouched rather than being read or backed up as another room.
+      try {
+        const legacyData = JSON.parse(fs.readFileSync(legacyPath, 'utf-8'));
+        if (legacyData.id === roomId) sourcePath = legacyPath;
+      } catch {
+        // Unknown ownership; ignore the legacy file.
+      }
+    }
     if (sourcePath) {
       try {
         const raw = fs.readFileSync(sourcePath, 'utf-8');
         const data = JSON.parse(raw);
+        if (data.id !== roomId) {
+          // A new hashed path is collision-free, so a mismatch here means the file was
+          // hand-edited or swapped; do not expose another room's content.
+          return {
+            id: roomId,
+            config: { ...DEFAULT_CONFIG },
+            messages: [],
+            marginComments: [],
+            systemPrompt: '',
+          };
+        }
         const config = { ...DEFAULT_CONFIG, ...(data.config || {}) };
         return {
           id: roomId,
