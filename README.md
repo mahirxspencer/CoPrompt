@@ -57,8 +57,9 @@ Set `COPROMPT_DEMO_STREAM=false` to disable the demo stream and return an error 
 
 - **Shared prompt editor** — TipTap + Yjs CRDT, live cursors and presence, persisted across restarts.
 - **One generation at a time per room** — a room-wide lock shows who is generating and for which model; Clear aborts an in-flight stream.
-- **Branching** — every assistant response continues from its prompt node; switch branches, and the LLM context follows the active branch only.
-- **Compare mode** — send one prompt to two models, stream both side by side, then keep the winner.
+- **Branching** — every assistant response continues from its prompt node; switch branches, and the LLM context follows the active branch only. Hover a branch chip to delete that side branch back to its fork; it refuses when the branch holds the room head, when someone is viewing it, when the branch has changed since the chip was drawn, or when it is the only branch, and the reason appears as a dismissible notice.
+- **Turn deletion** — deleting a prompt (or a reply) removes it and everything after it in that branch, along with whispers and margin comments attached to those messages. **Only** removes a single mid-branch message instead, re-attaching what followed it to the message above. Each compare card has the same Delete/Only controls, so one model's response can go while the other stays as a normal reply. The room head always lands on a real surviving branch tip, teammates watching a deleted message follow the new head, and half of a deleted compare pair renders as a normal reply.
+- **Compare mode** — send one prompt to two models, stream both side by side, then keep the winner. The room banner names both models, and a room with the same model on both sides runs it once instead of paying twice.
 - **Whispers and margin threads** — human-only notes attached to a message. `assembleLlmContext` filters them out server-side, so they never enter a prompt, even by accident.
 - **Cost and token accounting** — per-message usage, live spend vs demo, per-model pricing table, interrupted-response detection with a one-click retry (retries regenerate the same node in place).
 - **Export** — Markdown (active branch, whispers, comments, usage) or full JSON.
@@ -74,7 +75,7 @@ Set `COPROMPT_DEMO_STREAM=false` to disable the demo stream and return an error 
 | `npm run clean` | Delete test rooms (`test-*`, `tmp-*`) from `data/` |
 | `npm run clean:all` | Delete every room and Yjs doc |
 
-`npm test` starts its own server on a random port, runs 10 sections (multiplayer/Yjs, whisper isolation, margin threads, branching/compare, demo streaming and pricing, Yjs persistence, interrupted-stream recovery, model selectors and clear-during-generation, prompt seeding and export), and deletes the room files it created.
+`npm test` starts its own server on a random port with the provider keys blanked, so every prompt in the suite takes the local demo stream and no test can spend credits. It runs 12 sections (multiplayer/Yjs, whisper isolation, margin threads, branching/compare, demo streaming and pricing, Yjs persistence, interrupted-stream recovery, model selectors and clear-during-generation, prompt seeding and export, turn deletion with stale-chip/view-repair rules, and fork branch creation plus branch deletion and same-model compare demotion over the socket), and deletes the room files it created.
 
 ## Data layout
 

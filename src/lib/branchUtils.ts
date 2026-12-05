@@ -94,6 +94,90 @@ export function getChildMessages(messages: MessageNode[], messageId: string): Me
 }
 
 /**
+ * Collects a message together with every descendant hanging below it: replies, follow-up
+ * turns and whispers attached to those nodes. Pruning downward never leaves a dangling
+ * parentId, which is why deletion works on a subtree instead of a single node.
+ */
+export function collectSubtreeIds(messages: MessageNode[], messageId: string): Set<string> {
+  const removed = new Set<string>();
+  if (!messages.some((m) => m.id === messageId)) return removed;
+
+  removed.add(messageId);
+  let grew = true;
+  while (grew) {
+    grew = false;
+    for (const m of messages) {
+      if (!removed.has(m.id) && m.parentId && removed.has(m.parentId)) {
+        removed.add(m.id);
+        grew = true;
+      }
+    }
+  }
+  return removed;
+}
+
+/**
+ * Size of every node's subtree in one pass over a child index, so the delete UI can say
+ * how much a click removes without re-walking the tree once per message.
+ */
+export function getSubtreeSizes(messages: MessageNode[]): Record<string, number> {
+  const childrenByParent = new Map<string, MessageNode[]>();
+  for (const m of messages) {
+    if (!m.parentId) continue;
+    const siblings = childrenByParent.get(m.parentId);
+    if (siblings) siblings.push(m);
+    else childrenByParent.set(m.parentId, [m]);
+  }
+
+  const sizes: Record<string, number> = {};
+  const visiting = new Set<string>();
+  const compute = (id: string): number => {
+    if (sizes[id] !== undefined) return sizes[id];
+    if (visiting.has(id)) return 0; // malformed cycle in a hand-edited room file
+    visiting.add(id);
+    let total = 1;
+    for (const child of childrenByParent.get(id) ?? []) total += compute(child.id);
+    visiting.delete(id);
+    sizes[id] = total;
+    return total;
+  };
+
+  for (const m of messages) compute(m.id);
+  return sizes;
+}
+
+/**
+ * Collects the nodes of one side branch: the leaf, its ancestors, up to (but not
+ * including) the fork they grew from. Whispers don't count as children, so a node with
+ * one real child and a note is not a fork. Returns an empty set when the branch has no
+ * fork above it, i.e. it is the whole conversation.
+ */
+export function collectBranchIds(messages: MessageNode[], leafId: string): Set<string> {
+  const byId = buildMessageMap(messages);
+  const realChildren = new Map<string, number>();
+  for (const m of messages) {
+    if (m.role === 'whisper' || !m.parentId) continue;
+    realChildren.set(m.parentId, (realChildren.get(m.parentId) ?? 0) + 1);
+  }
+
+  const branch = new Set<string>();
+  let current = byId.get(leafId);
+  if (!current || current.role === 'whisper') return branch;
+
+  while (current) {
+    branch.add(current.id);
+    const parent: MessageNode | undefined = current.parentId
+      ? byId.get(current.parentId)
+      : undefined;
+    if (!parent) return new Set<string>();
+    if ((realChildren.get(parent.id) ?? 0) > 1) return branch;
+    current = parent;
+  }
+
+  return new Set<string>();
+}
+
+/**
  * Assembles LLM context messages strictly excluding whispers and margin comments.
  */
 export function assembleLlmContext(

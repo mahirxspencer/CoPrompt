@@ -31,6 +31,13 @@ export interface StreamPromptOptions {
 const DEMO_CHUNK_DELAY_MS = 15;
 const DEMO_STREAM_ENABLED = process.env.COPROMPT_DEMO_STREAM !== 'false';
 
+/** How long the connect phase may wait for response headers before releasing the room. */
+const RESPONSE_TIMEOUT_MS = 45_000;
+
+/** Same wording persistence uses, so a stopped stream and a restart-settled one read alike. */
+const INTERRUPTED_EMPTY_TEXT =
+  '⚠️ Response was interrupted before any content arrived. Use Retry to regenerate it.';
+
 type LlmCredentials = {
   apiKey: string;
   provider: LlmProvider;
@@ -241,6 +248,55 @@ export async function streamSingleModelResponse(options: StreamPromptOptions): P
     headers['X-Title'] = 'CoPrompt Workbench';
   }
 
+  let accumulatedContent = '';
+  let reportedUsage: TokenUsage | undefined;
+  // Guards the assistant placeholder: exactly one terminal event, or clients keep
+  // rendering "Thinking..." for a message no stream is writing to any more.
+  let settled = false;
+
+  const settle = (content: string, recordUsage = true) => {
+    if (settled) return;
+    settled = true;
+    const usage = recordUsage
+      ? reportedUsage ?? estimateUsage(contextPromptText, content)
+      : undefined;
+    roomManager.updateMessageContent(roomId, assistantMsg.id, content, false);
+    if (usage) roomManager.updateMessageUsage(roomId, assistantMsg.id, usage);
+    roomManager.broadcastToRoom(roomId, {
+      type: 'STREAM_END',
+      messageId: assistantMsg.id,
+      fullContent: content,
+      usage,
+      isDemo: false,
+    });
+  };
+
+  const settleWithError = (errorMsg: string) => {
+    if (settled) return;
+    settled = true;
+    const content = accumulatedContent.trim()
+      ? `${accumulatedContent}\n\n⚠️ ${errorMsg}`
+      : `⚠️ ${errorMsg}`;
+    roomManager.updateMessageContent(roomId, assistantMsg.id, content, false);
+    roomManager.broadcastToRoom(roomId, {
+      type: 'STREAM_ERROR',
+      messageId: assistantMsg.id,
+      error: errorMsg,
+    });
+  };
+
+  // Stop Generation / Clear abort through this controller, and the connect phase gets a
+  // deadline so an unresponsive provider cannot hold the room lock indefinitely.
+  const requestController = new AbortController();
+  let headersTimedOut = false;
+  const headersTimer = setTimeout(() => {
+    headersTimedOut = true;
+    requestController.abort();
+  }, RESPONSE_TIMEOUT_MS);
+  const forwardAbort = () => requestController.abort();
+  if (abortSignal?.aborted) requestController.abort();
+  else abortSignal?.addEventListener('abort', forwardAbort, { once: true });
+
   const requestCompletion = () =>
     fetch(PROVIDER_ENDPOINTS[provider], {
       method: 'POST',
@@ -252,17 +308,42 @@ export async function streamSingleModelResponse(options: StreamPromptOptions): P
         stream: true,
         stream_options: { include_usage: true },
       }),
-      signal: abortSignal,
+      signal: requestController.signal,
     });
 
-  let response = await requestCompletion();
+  let response: Response;
+  try {
+    response = await requestCompletion();
 
-  // Providers (notably Google) return transient 429/503 under load; retry once before surfacing an error.
-  if ((response.status === 429 || response.status === 503) && !abortSignal?.aborted) {
-    await sleep(900);
-    if (!abortSignal?.aborted) {
-      response = await requestCompletion();
+    // Providers (notably Google) return transient 429/503 under load; retry once before surfacing an error.
+    if (
+      (response.status === 429 || response.status === 503) &&
+      !requestController.signal.aborted
+    ) {
+      await sleep(900);
+      if (!requestController.signal.aborted) {
+        response = await requestCompletion();
+      }
     }
+  } catch (err: any) {
+    // Stopping (or timing out) before the first byte used to leave the placeholder
+    // streaming forever, because this rejection escaped the read loop's try/finally.
+    if (headersTimedOut) {
+      settleWithError(
+        `${providerLabel} did not respond within ${RESPONSE_TIMEOUT_MS / 1000}s. The room is unlocked — run the prompt again.`
+      );
+    } else if (abortSignal?.aborted || err?.name === 'AbortError') {
+      console.log(`[LLMStreamer] Stream aborted before first byte for ${assistantMsg.id}`);
+      settle(INTERRUPTED_EMPTY_TEXT, false);
+    } else {
+      console.error(`[LLMStreamer] Request failed:`, err);
+      settleWithError(err?.message || `Could not reach ${providerLabel}`);
+    }
+    return accumulatedContent;
+  } finally {
+    // Headers are in (or the attempt failed): the connect deadline no longer applies,
+    // but the forwarded Stop still tears down a live body.
+    clearTimeout(headersTimer);
   }
 
   if (!response.ok) {
@@ -286,18 +367,18 @@ export async function streamSingleModelResponse(options: StreamPromptOptions): P
       messageId: assistantMsg.id,
       error: errorMsg,
     });
+    settled = true;
     throw new Error(errorMsg);
   }
 
   const reader = response.body?.getReader();
   if (!reader) {
-    throw new Error('ReadableStream not supported by response');
+    settleWithError('ReadableStream not supported by response');
+    return accumulatedContent;
   }
 
   const decoder = new TextDecoder('utf-8');
-  let accumulatedContent = '';
   let buffer = '';
-  let reportedUsage: TokenUsage | undefined;
   let streamDone = false;
   let lastPersistAt = 0;
 
@@ -367,24 +448,13 @@ export async function streamSingleModelResponse(options: StreamPromptOptions): P
       console.log(`[LLMStreamer] Stream aborted for ${assistantMsg.id}`);
     } else {
       console.error(`[LLMStreamer] Stream read error:`, err);
-      roomManager.broadcastToRoom(roomId, {
-        type: 'STREAM_ERROR',
-        messageId: assistantMsg.id,
-        error: err.message || 'Stream connection interrupted',
-      });
+      settleWithError(err.message || 'Stream connection interrupted');
     }
   } finally {
-    const usage = reportedUsage ?? estimateUsage(contextPromptText, accumulatedContent);
-    // Finalize message content
-    roomManager.updateMessageContent(roomId, assistantMsg.id, accumulatedContent, false);
-    roomManager.updateMessageUsage(roomId, assistantMsg.id, usage);
-    roomManager.broadcastToRoom(roomId, {
-      type: 'STREAM_END',
-      messageId: assistantMsg.id,
-      fullContent: accumulatedContent,
-      usage,
-      isDemo: false,
-    });
+    // A stop before the first token still has to end the placeholder, otherwise the
+    // "Thinking..." card lives on for the whole room — and on disk — forever.
+    const content = accumulatedContent.trim() ? accumulatedContent : INTERRUPTED_EMPTY_TEXT;
+    settle(content, accumulatedContent.trim().length > 0);
   }
 
   return accumulatedContent;

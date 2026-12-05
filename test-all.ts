@@ -3,7 +3,12 @@ import net from 'net';
 import WebSocket from 'ws';
 import * as Y from 'yjs';
 import { WebsocketProvider } from 'y-websocket';
-import { assembleLlmContext, getActiveBranchPath } from './src/lib/branchUtils';
+import {
+  assembleLlmContext,
+  getActiveBranchPath,
+  getAllBranchLeaves,
+  getSubtreeSizes,
+} from './src/lib/branchUtils';
 import { MessageNode, MarginComment } from './src/types/room';
 import { roomManager } from './server/roomManager';
 import { streamSingleModelResponse } from './server/llmStreamer';
@@ -80,6 +85,211 @@ function cleanupNewDataFiles(before: Set<string>): number {
   return removed;
 }
 
+// 12. Test fork branch creation and branch deletion end to end over the socket
+async function testBranchCreationAndDeletionOverWs(roomWsUrl: string) {
+  console.log('\n--- 12. Testing Fork Branch Creation & Branch Deletion Over the Wire ---');
+  const roomId = 'test-branch-wire-' + Date.now();
+  const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+  const until = async (label: string, check: () => boolean, timeoutMs = 15000) => {
+    const start = Date.now();
+    while (Date.now() - start < timeoutMs) {
+      if (check()) return;
+      await sleep(50);
+    }
+    throw new Error(`Timed out waiting for ${label}`);
+  };
+
+  const ws = new WebSocket(roomWsUrl);
+  await new Promise<void>((res) => ws.once('open', res));
+
+  let messages: MessageNode[] = [];
+  let config: any = null;
+  let isGenerating = false;
+  let lastRefusal: string | null = null;
+  // Read through a call so TS does not narrow the variable to its initial null after the
+  // socket handler has assigned it in a closure.
+  const readRefusal = () => lastRefusal;
+
+  ws.on('message', (raw) => {
+    const data = JSON.parse(raw.toString());
+    if (data.type === 'ROOM_STATE') {
+      messages = data.messages;
+      config = data.config;
+      isGenerating = data.isGenerating;
+    } else if (data.type === 'CONFIG_UPDATED') {
+      config = data.config;
+    } else if (data.type === 'MESSAGE_ADDED') {
+      if (!messages.some((m) => m.id === data.message.id)) {
+        messages = [...messages, data.message];
+      }
+    } else if (data.type === 'STREAM_CHUNK') {
+      messages = messages.map((m) =>
+        m.id === data.messageId ? { ...m, content: m.content + data.chunk } : m
+      );
+    } else if (data.type === 'STREAM_END') {
+      messages = messages.map((m) =>
+        m.id === data.messageId
+          ? { ...m, content: data.fullContent, isStreaming: false }
+          : m
+      );
+    } else if (data.type === 'GENERATION_STATUS') {
+      isGenerating = data.isGenerating;
+    } else if (data.type === 'DELETE_REFUSED') {
+      lastRefusal = data.reason;
+    }
+  });
+
+  const send = (payload: Record<string, unknown>) => ws.send(JSON.stringify(payload));
+  const finishedReplies = () => messages.filter((m) => m.role === 'assistant' && m.content.length > 0);
+
+  send({
+    type: 'JOIN_ROOM',
+    roomId,
+    participant: { clientId: 'user_a', name: 'Alice', color: '#3b82f6' },
+  });
+  await until('room join', () => config !== null);
+
+  // First turn over the wire: prompt, streamed reply, head on the reply, one branch.
+  send({ type: 'RUN_PROMPT', promptText: 'First prompt', activeLeafId: null });
+  await until(
+    'first answer',
+    () => !isGenerating && finishedReplies().length === 1 && messages.length === 2
+  );
+
+  const firstPrompt = messages.find((m) => m.role === 'user');
+  const firstAnswer = messages.find((m) => m.role === 'assistant');
+  if (!firstPrompt || !firstAnswer) {
+    throw new Error('First turn did not produce a prompt and a reply');
+  }
+  if (config.activeLeafId !== firstAnswer.id) {
+    throw new Error(`Head should sit on the first reply, got ${config.activeLeafId}`);
+  }
+  if (getAllBranchLeaves(messages).length !== 1) {
+    throw new Error('A single turn should be a single branch');
+  }
+
+  // Fork from the first prompt: the new prompt must attach at that node, not at the head.
+  send({ type: 'RUN_PROMPT', promptText: 'Forked prompt', activeLeafId: firstPrompt.id });
+  await until(
+    'forked answer',
+    () => !isGenerating && finishedReplies().length === 2 && messages.length === 4
+  );
+
+  const forkedPrompt = messages.find((m) => m.content === 'Forked prompt');
+  const forkedAnswer = messages.find((m) => m.role === 'assistant' && m.parentId === forkedPrompt?.id);
+  if (!forkedPrompt || !forkedAnswer) {
+    throw new Error('Fork run did not produce a prompt and a reply');
+  }
+  if (forkedPrompt.parentId !== firstPrompt.id) {
+    throw new Error(
+      `Forked prompt attached to ${forkedPrompt.parentId}, expected the forked node ${firstPrompt.id}`
+    );
+  }
+  const leavesAfterFork = getAllBranchLeaves(messages);
+  if (leavesAfterFork.length !== 2) {
+    throw new Error(`Fork should add a second branch, got ${leavesAfterFork.length}`);
+  }
+  if (!leavesAfterFork.some((leaf) => leaf.id === firstAnswer.id)) {
+    throw new Error('The original branch tip disappeared when the fork was created');
+  }
+  if (config.activeLeafId !== forkedAnswer.id) {
+    throw new Error('Running on a fork should move the head onto the new branch');
+  }
+  console.log('✅ Fork run attaches the prompt at the forked node and adds a second branch');
+
+  // The new branch holds the head, so deleting it must be refused.
+  send({ type: 'DELETE_BRANCH', leafId: forkedAnswer.id });
+  await until('head branch refusal', () => lastRefusal !== null);
+  if (!readRefusal()?.includes('room head')) {
+    throw new Error(`Head-branch refusal did not reach the client: ${readRefusal()}`);
+  }
+  if (!messages.some((m) => m.id === forkedPrompt.id)) {
+    throw new Error('Deleting the branch that holds the room head was allowed');
+  }
+  console.log('✅ Branch delete refuses the head branch and says why');
+
+  // Move the room head back to the first branch, then delete the fork.
+  send({ type: 'SET_ACTIVE_LEAF', leafId: firstAnswer.id });
+  await until('head move', () => config.activeLeafId === firstAnswer.id);
+
+  send({ type: 'DELETE_BRANCH', leafId: forkedAnswer.id });
+  await until('branch delete', () => !messages.some((m) => m.id === forkedPrompt.id));
+
+  if (messages.length !== 2) {
+    throw new Error(`Branch delete left ${messages.length} messages, expected the first turn only`);
+  }
+  const leavesAfterDelete = getAllBranchLeaves(messages);
+  if (leavesAfterDelete.length !== 1 || leavesAfterDelete[0].id !== firstAnswer.id) {
+    throw new Error(
+      `Branch delete left tips ${JSON.stringify(leavesAfterDelete.map((m) => m.id))}`
+    );
+  }
+  if (config.activeLeafId !== firstAnswer.id) {
+    throw new Error('Branch delete moved the head off the surviving branch');
+  }
+  console.log('✅ Branch delete removes the fork back to its parent and keeps the head branch');
+
+  // The surviving branch is the whole conversation, so it is no longer deletable.
+  send({ type: 'DELETE_BRANCH', leafId: firstAnswer.id });
+  await sleep(400);
+  if (messages.length !== 2) {
+    throw new Error('Deleting the only remaining branch was allowed');
+  }
+  console.log('✅ Branch delete refuses the only remaining branch');
+
+  // Compare mode with the same model on both sides is demoted to one run, not two.
+  const sharedModel = 'google/gemini-2.5-flash';
+  send({
+    type: 'UPDATE_CONFIG',
+    config: { modelA: sharedModel, modelB: sharedModel, compareMode: true },
+  });
+  await until(
+    'same-model compare config',
+    () =>
+      config?.modelA === sharedModel &&
+      config?.modelB === sharedModel &&
+      config?.compareMode === true
+  );
+
+  const beforeSharedRun = messages.length;
+  const assistantsBefore = messages.filter((m) => m.role === 'assistant').length;
+  send({
+    type: 'RUN_PROMPT',
+    promptText: 'Same model on both sides',
+    activeLeafId: config.activeLeafId,
+  });
+  await until(
+    'demoted compare run',
+    () => !isGenerating && messages.length === beforeSharedRun + 2
+  );
+
+  const assistantsAfter = messages.filter((m) => m.role === 'assistant');
+  if (assistantsAfter.length !== assistantsBefore + 1) {
+    throw new Error(
+      `Same-model compare produced ${assistantsAfter.length - assistantsBefore} responses, expected 1`
+    );
+  }
+  const demotedReply = assistantsAfter[assistantsAfter.length - 1];
+  if (demotedReply.compareGroupId) {
+    throw new Error('Same-model compare still produced a compare card');
+  }
+  if (config.activeLeafId !== demotedReply.id) {
+    throw new Error('Demoted compare run did not move the head onto its single reply');
+  }
+  console.log('✅ Compare mode with the same model on both sides runs it once');
+
+  // A delete aimed at a message that is already gone answers instead of failing silently.
+  lastRefusal = null;
+  send({ type: 'DELETE_MESSAGE', messageId: 'msg_that_never_existed' });
+  await until('missing message refusal', () => lastRefusal !== null);
+  if (!readRefusal()?.includes('already gone')) {
+    throw new Error(`Missing-message delete did not report a reason: ${readRefusal()}`);
+  }
+  console.log('✅ A delete for a message that no longer exists reports back');
+
+  ws.close();
+}
+
 async function main() {
   const TEST_PORT = await getAvailablePort();
   const roomWsUrl = `ws://localhost:${TEST_PORT}/ws`;
@@ -88,7 +298,16 @@ async function main() {
   console.log('🚀 Launching test CoPrompt server on port', TEST_PORT);
 
   const serverProc = spawn('npx', ['tsx', 'server/index.ts'], {
-    env: { ...process.env, PORT: String(TEST_PORT) },
+    // Blank the provider keys (an empty var still shadows .env.local) so every prompt in
+    // the suite takes the local demo stream and no test can spend the owner's credits.
+    env: {
+      ...process.env,
+      PORT: String(TEST_PORT),
+      COPROMPT_DEMO_STREAM: 'true',
+      OPENROUTER_API_KEY: '',
+      GOOGLE_AI_API_KEY: '',
+      GEMINI_API_KEY: '',
+    },
     shell: true,
   });
 
@@ -117,6 +336,8 @@ async function main() {
     await testModelSelectAndClearDuringGeneration();
     await testSeedAndMarkdownExport();
     await testProviderAwareModelGating();
+    await testTurnDeletion();
+    await testBranchCreationAndDeletionOverWs(roomWsUrl);
   } catch (err) {
     testError = err;
   } finally {
@@ -451,6 +672,54 @@ async function testBranchSwitchingAndCompareMode() {
     throw new Error(`Compare winner selection traversal failed: ${JSON.stringify(chosenIds)}`);
   }
   console.log('✅ Compare mode winner selection verified: only chosen model branch continues in active path');
+
+  // Arriving first must not count as a pick; only an explicit selection records one.
+  const pickRoomId = 'test-compare-pick-' + Date.now();
+  const prompt = roomManager.addMessage(pickRoomId, {
+    parentId: null,
+    role: 'user',
+    authorName: 'Alice',
+    content: 'Explain monads',
+  });
+  const modelA = roomManager.addMessage(pickRoomId, {
+    parentId: prompt.id,
+    role: 'assistant',
+    authorName: 'Model A',
+    modelId: 'google/gemini-2.5-flash',
+    compareGroupId: 'cmp_pick',
+    content: 'A monad is a design pattern...',
+  });
+  const modelB = roomManager.addMessage(pickRoomId, {
+    parentId: prompt.id,
+    role: 'assistant',
+    authorName: 'Model B',
+    modelId: 'anthropic/claude-3.5-sonnet',
+    compareGroupId: 'cmp_pick',
+    content: 'In functional programming, monads are...',
+  });
+  const pickRoom = roomManager.getOrCreateRoom(pickRoomId);
+
+  if (pickRoom.config.activeLeafId !== modelA.id) {
+    throw new Error('Compare head should advance to the first response that arrives');
+  }
+  if (Object.keys(pickRoom.config.comparePicks || {}).length > 0) {
+    throw new Error('Arrival order must not be recorded as a winner pick');
+  }
+
+  // Moving the head onto a compare branch is not a pick; only the explicit flag records one.
+  roomManager.setActiveLeaf(pickRoomId, modelA.id);
+  if (pickRoom.config.comparePicks?.cmp_pick) {
+    throw new Error('Moving the room head recorded a winner without an explicit pick');
+  }
+
+  roomManager.setActiveLeaf(pickRoomId, modelB.id, true);
+  if (pickRoom.config.activeLeafId !== modelB.id) {
+    throw new Error('Picking a winner did not move the room head');
+  }
+  if (pickRoom.config.comparePicks?.cmp_pick !== modelB.id) {
+    throw new Error(`Explicit compare pick was not recorded: ${JSON.stringify(pickRoom.config.comparePicks)}`);
+  }
+  console.log('✅ Compare head advance is not a winner; only an explicit pick is recorded');
 }
 
 // 5. Test keyless demo streaming and approximate pricing math
@@ -898,6 +1167,386 @@ async function testProviderAwareModelGating() {
     throw new Error('Retry must not be blocked when a message has no model id');
   }
   console.log('✅ Retry is gated on the message model and stays usable for Gemini or demo messages');
+}
+
+// 11. Test turn deletion: prune downward, repair the head, keep sibling branches intact
+async function testTurnDeletion() {
+  console.log('\n--- 11. Testing Turn Deletion ---');
+  const roomId = 'test-delete-' + Date.now();
+
+  const u1 = roomManager.addMessage(roomId, { parentId: null, role: 'user', authorName: 'Alice', content: 'First prompt' });
+  const a1 = roomManager.addMessage(roomId, { parentId: u1.id, role: 'assistant', authorName: 'Model A', modelId: 'google/gemini-2.5-flash', content: 'First answer' });
+  const w1 = roomManager.addMessage(roomId, { parentId: a1.id, role: 'whisper', authorName: 'Bob', content: 'note on the first answer' });
+
+  // Branch A: a compare pair, a follow-up turn under it, and a whisper on that turn.
+  const u2 = roomManager.addMessage(roomId, { parentId: a1.id, role: 'user', authorName: 'Alice', content: 'Second prompt' });
+  const a2 = roomManager.addMessage(roomId, { parentId: u2.id, role: 'assistant', authorName: 'Model A', modelId: 'google/gemini-2.5-flash', content: 'Second answer', compareGroupId: 'cmp_delete' });
+  const a2b = roomManager.addMessage(roomId, { parentId: u2.id, role: 'assistant', authorName: 'Model B', modelId: 'anthropic/claude-3.5-sonnet', content: 'Rival answer', compareGroupId: 'cmp_delete' });
+  const u3 = roomManager.addMessage(roomId, { parentId: a2.id, role: 'user', authorName: 'Alice', content: 'Follow-up' });
+  const a3 = roomManager.addMessage(roomId, { parentId: u3.id, role: 'assistant', authorName: 'Model A', modelId: 'google/gemini-2.5-flash', content: 'Third answer' });
+  roomManager.addMessage(roomId, { parentId: u3.id, role: 'whisper', authorName: 'Bob', content: 'note on the follow-up' });
+
+  // Branch B hangs off the same fork and must survive untouched.
+  const u2x = roomManager.addMessage(roomId, { parentId: a1.id, role: 'user', authorName: 'Alice', content: 'Alternative prompt' });
+  const a2x = roomManager.addMessage(roomId, { parentId: u2x.id, role: 'assistant', authorName: 'Model A', modelId: 'google/gemini-2.5-flash', content: 'Alternative answer' });
+
+  roomManager.addMarginComment(roomId, {
+    messageId: a2.id,
+    authorName: 'Bob',
+    authorColor: '#f59e0b',
+    text: 'thread on branch A',
+    parentCommentId: null,
+  });
+  roomManager.setActiveLeaf(roomId, a2b.id);
+  roomManager.setActiveLeaf(roomId, a3.id);
+
+  const result = roomManager.deleteMessage(roomId, u2.id);
+  if (!result) throw new Error('Deleting a turn returned nothing');
+
+  const room = roomManager.getOrCreateRoom(roomId);
+  const remaining = room.messages.map((m) => m.id).sort();
+  const expected = [u1.id, a1.id, w1.id, u2x.id, a2x.id].sort();
+
+  if (result.removed.length !== 6) {
+    throw new Error(`Expected 6 messages removed, got ${result.removed.length}`);
+  }
+  if (JSON.stringify(remaining) !== JSON.stringify(expected)) {
+    throw new Error(`Wrong survivors after turn delete: ${JSON.stringify(remaining)}`);
+  }
+  if (room.config.activeLeafId !== a2x.id) {
+    throw new Error(
+      `Head should fall back to the newest surviving branch tip, got ${room.config.activeLeafId}`
+    );
+  }
+  if (!getAllBranchLeaves(room.messages).some((leaf) => leaf.id === room.config.activeLeafId)) {
+    throw new Error('Head is no longer a branch tip after deletion');
+  }
+  if (room.marginComments.length !== 0) {
+    throw new Error(`Margin comments on deleted messages survived: ${room.marginComments.length}`);
+  }
+  if (room.config.comparePicks?.cmp_delete) {
+    throw new Error('A compare pick survived the deletion of its whole group');
+  }
+  console.log('✅ Turn delete prunes the branch below it, moves the head to a surviving tip');
+
+  // Deleting one side of an undecided compare pair leaves a normal reply, not a lone card.
+  const loneRoomId = 'test-delete-compare-' + Date.now();
+  const q = roomManager.addMessage(loneRoomId, { parentId: null, role: 'user', authorName: 'Alice', content: 'Pick one' });
+  const keep = roomManager.addMessage(loneRoomId, { parentId: q.id, role: 'assistant', authorName: 'Model A', modelId: 'google/gemini-2.5-flash', content: 'Kept', compareGroupId: 'cmp_lone' });
+  const drop = roomManager.addMessage(loneRoomId, { parentId: q.id, role: 'assistant', authorName: 'Model B', modelId: 'anthropic/claude-3.5-sonnet', content: 'Dropped', compareGroupId: 'cmp_lone' });
+
+  roomManager.deleteMessage(loneRoomId, drop.id);
+  const loneRoom = roomManager.getOrCreateRoom(loneRoomId);
+  if (loneRoom.messages.length !== 2) {
+    throw new Error(`Deleting one compare response left ${loneRoom.messages.length} messages`);
+  }
+  if (loneRoom.messages.find((m) => m.id === keep.id)?.compareGroupId !== undefined) {
+    throw new Error('Surviving compare response kept a dangling compare group');
+  }
+  console.log('✅ Deleting half a compare pair leaves the survivor as a normal reply');
+
+  // "Only" remove: one mid-branch message goes, its children take its place.
+  const onlyRoomId = 'test-delete-only-' + Date.now();
+  const op = roomManager.addMessage(onlyRoomId, {
+    parentId: null,
+    role: 'user',
+    authorName: 'Alice',
+    content: 'Opening prompt',
+  });
+  const oa = roomManager.addMessage(onlyRoomId, {
+    parentId: op.id,
+    role: 'assistant',
+    authorName: 'Model A',
+    modelId: 'google/gemini-2.5-flash',
+    content: 'Bad answer to drop on its own',
+  });
+  const of = roomManager.addMessage(onlyRoomId, {
+    parentId: oa.id,
+    role: 'user',
+    authorName: 'Bob',
+    content: 'Follow-up worth keeping',
+  });
+  const ot = roomManager.addMessage(onlyRoomId, {
+    parentId: of.id,
+    role: 'assistant',
+    authorName: 'Model A',
+    modelId: 'google/gemini-2.5-flash',
+    content: 'Kept answer',
+  });
+
+  roomManager.deleteMessage(onlyRoomId, oa.id, 'node');
+  const onlyRoom = roomManager.getOrCreateRoom(onlyRoomId);
+  if (onlyRoom.messages.length !== 3) {
+    throw new Error(`Only-remove left ${onlyRoom.messages.length} messages, expected 3`);
+  }
+  if (onlyRoom.messages.find((m) => m.id === of.id)?.parentId !== op.id) {
+    throw new Error('Only-remove did not re-attach the child to the deleted message\'s parent');
+  }
+  if (onlyRoom.config.activeLeafId !== ot.id) {
+    throw new Error('Only-remove moved the head even though it was not the deleted message');
+  }
+  const splicedContext = assembleLlmContext(onlyRoom.messages, onlyRoom.config.activeLeafId);
+  const splicedContents = splicedContext.map((m) => m.content);
+  if (splicedContents.some((content) => content.includes('Bad answer'))) {
+    throw new Error(`Removed reply still reaches the LLM context: ${JSON.stringify(splicedContents)}`);
+  }
+  if (splicedContext[0].role !== 'user' || splicedContext[1].role !== 'user') {
+    throw new Error(
+      `Spliced follow-up should now follow the opening prompt directly, got ${JSON.stringify(splicedContext.map((m) => m.role))}`
+    );
+  }
+  const spliceSizes = getSubtreeSizes(onlyRoom.messages);
+  if (spliceSizes[op.id] !== 3 || spliceSizes[of.id] !== 2 || spliceSizes[ot.id] !== 1) {
+    throw new Error(`Subtree sizes are wrong after the splice: ${JSON.stringify(spliceSizes)}`);
+  }
+
+  // Removing the head itself falls back to a surviving branch tip.
+  roomManager.deleteMessage(onlyRoomId, ot.id, 'node');
+  if (roomManager.getOrCreateRoom(onlyRoomId).config.activeLeafId !== of.id) {
+    throw new Error('Removing the head node did not fall back to the surviving tip');
+  }
+  console.log('✅ Only-remove splices children onto the parent and keeps a valid branch tip');
+
+  // Branch delete: a side branch goes back to its fork; the head's branch is refused.
+  const branchRoomId = 'test-delete-branch-' + Date.now();
+  const bq = roomManager.addMessage(branchRoomId, {
+    parentId: null,
+    role: 'user',
+    authorName: 'Alice',
+    content: 'Shared prompt',
+  });
+  const ba = roomManager.addMessage(branchRoomId, {
+    parentId: bq.id,
+    role: 'assistant',
+    authorName: 'Model A',
+    modelId: 'google/gemini-2.5-flash',
+    content: 'Shared answer',
+  });
+  const leftTurn = roomManager.addMessage(branchRoomId, {
+    parentId: ba.id,
+    role: 'user',
+    authorName: 'Alice',
+    content: 'Left turn',
+  });
+  const leftLeaf = roomManager.addMessage(branchRoomId, {
+    parentId: leftTurn.id,
+    role: 'assistant',
+    authorName: 'Model A',
+    modelId: 'google/gemini-2.5-flash',
+    content: 'Left answer',
+  });
+  roomManager.addMessage(branchRoomId, {
+    parentId: leftLeaf.id,
+    role: 'whisper',
+    authorName: 'Bob',
+    content: 'note on the left branch',
+  });
+  const rightTurn = roomManager.addMessage(branchRoomId, {
+    parentId: ba.id,
+    role: 'user',
+    authorName: 'Bob',
+    content: 'Right turn',
+  });
+  const rightLeaf = roomManager.addMessage(branchRoomId, {
+    parentId: rightTurn.id,
+    role: 'assistant',
+    authorName: 'Model A',
+    modelId: 'google/gemini-2.5-flash',
+    content: 'Right answer',
+  });
+
+  // A teammate looking at the side branch blocks the delete until they look elsewhere.
+  roomManager.joinRoom(branchRoomId, {
+    ws: { readyState: 1, send: () => {} } as unknown as WebSocket,
+    participant: { clientId: 'viewer_bob', name: 'Bob', color: '#22c55e' },
+    roomId: branchRoomId,
+  });
+  roomManager.setViewedLeaf(branchRoomId, 'viewer_bob', leftLeaf.id);
+  const viewerRefused = roomManager.deleteBranch(branchRoomId, leftLeaf.id);
+  if (!('refused' in viewerRefused) || !viewerRefused.refused.includes('Bob')) {
+    throw new Error('Deleting a branch a teammate is viewing was allowed');
+  }
+  roomManager.setViewedLeaf(branchRoomId, 'viewer_bob', null);
+
+  // The head only means something on a tip: syncing everyone to a fork point resolves to
+  // the newest tip below it instead of truncating the branch strip.
+  const normalizedHead = roomManager.setActiveLeaf(branchRoomId, ba.id);
+  if (normalizedHead !== rightLeaf.id) {
+    throw new Error(
+      `Syncing to a fork point should resolve to the newest tip ${rightLeaf.id}, got ${normalizedHead}`
+    );
+  }
+
+  const leftDeleted = roomManager.deleteBranch(branchRoomId, leftLeaf.id);
+  if ('refused' in leftDeleted) {
+    throw new Error(`Side branch delete was refused: ${leftDeleted.refused}`);
+  }
+  const branchRoom = roomManager.getOrCreateRoom(branchRoomId);
+  if (branchRoom.messages.some((m) => m.id === leftTurn.id || m.id === leftLeaf.id)) {
+    throw new Error('Side branch delete left nodes behind');
+  }
+  if (branchRoom.messages.length !== 4) {
+    throw new Error(
+      `Branch delete left ${branchRoom.messages.length} messages, expected the shared pair plus the right branch`
+    );
+  }
+  if (branchRoom.config.activeLeafId !== rightLeaf.id) {
+    throw new Error('Deleting a side branch moved the room head');
+  }
+  const branchContext = assembleLlmContext(branchRoom.messages, branchRoom.config.activeLeafId);
+  if (branchContext.some((m) => m.content.includes('Left'))) {
+    throw new Error('Deleted branch still reaches the LLM context');
+  }
+
+  if (!('refused' in roomManager.deleteBranch(branchRoomId, rightLeaf.id))) {
+    throw new Error('Deleting the branch that holds the room head was allowed');
+  }
+
+  const linearRoomId = 'test-delete-branch-linear-' + Date.now();
+  const lp = roomManager.addMessage(linearRoomId, {
+    parentId: null,
+    role: 'user',
+    authorName: 'Alice',
+    content: 'Only prompt',
+  });
+  const la = roomManager.addMessage(linearRoomId, {
+    parentId: lp.id,
+    role: 'assistant',
+    authorName: 'Model A',
+    modelId: 'google/gemini-2.5-flash',
+    content: 'Only answer',
+  });
+  if (!('refused' in roomManager.deleteBranch(linearRoomId, la.id))) {
+    throw new Error('Deleting the only branch (no fork) was allowed');
+  }
+
+  // A chip goes stale when a teammate keeps running from that leaf: the node is no
+  // longer a tip, so its subtree now reaches newer turns - including the head ones.
+  const staleRoomId = 'test-delete-branch-stale-' + Date.now();
+  const sp = roomManager.addMessage(staleRoomId, {
+    parentId: null,
+    role: 'user',
+    authorName: 'Alice',
+    content: 'Root',
+  });
+  const sa = roomManager.addMessage(staleRoomId, {
+    parentId: sp.id,
+    role: 'assistant',
+    authorName: 'Model A',
+    modelId: 'google/gemini-2.5-flash',
+    content: 'Shared answer',
+  });
+  const s1 = roomManager.addMessage(staleRoomId, {
+    parentId: sa.id,
+    role: 'user',
+    authorName: 'Alice',
+    content: 'Older branch prompt',
+  });
+  const s1a = roomManager.addMessage(staleRoomId, {
+    parentId: s1.id,
+    role: 'assistant',
+    authorName: 'Model A',
+    modelId: 'google/gemini-2.5-flash',
+    content: 'Older branch answer',
+  });
+  const s2 = roomManager.addMessage(staleRoomId, {
+    parentId: sa.id,
+    role: 'user',
+    authorName: 'Bob',
+    content: 'Newer branch prompt',
+  });
+  const s2a = roomManager.addMessage(staleRoomId, {
+    parentId: s2.id,
+    role: 'assistant',
+    authorName: 'Model A',
+    modelId: 'google/gemini-2.5-flash',
+    content: 'Newer branch answer',
+  });
+  // The chip was drawn for s1a while it was the tip; this next turn grows it.
+  const s1b = roomManager.addMessage(staleRoomId, {
+    parentId: s1a.id,
+    role: 'user',
+    authorName: 'Alice',
+    content: 'Turn on the old tip',
+  });
+  const s1c = roomManager.addMessage(staleRoomId, {
+    parentId: s1b.id,
+    role: 'assistant',
+    authorName: 'Model A',
+    modelId: 'google/gemini-2.5-flash',
+    content: 'Answer on the old tip',
+  });
+
+  const staleRefused = roomManager.deleteBranch(staleRoomId, s1a.id);
+  if (!('refused' in staleRefused)) {
+    throw new Error('Deleting a stale non-tip leaf was allowed and would have removed newer turns');
+  }
+  const staleRoom = roomManager.getOrCreateRoom(staleRoomId);
+  if (staleRoom.messages.length !== 8) {
+    throw new Error(`Stale branch delete removed messages despite the refusal (${staleRoom.messages.length} left)`);
+  }
+  if (!staleRoom.messages.some((m) => m.id === s1c.id)) {
+    throw new Error('Stale branch delete removed the newest tip');
+  }
+
+  // A teammate watching a deleted message follows the surviving head, never a dead id.
+  const repairRoomId = 'test-delete-view-repair-' + Date.now();
+  const rp = roomManager.addMessage(repairRoomId, {
+    parentId: null,
+    role: 'user',
+    authorName: 'Alice',
+    content: 'Root',
+  });
+  const ra = roomManager.addMessage(repairRoomId, {
+    parentId: rp.id,
+    role: 'assistant',
+    authorName: 'Model A',
+    modelId: 'google/gemini-2.5-flash',
+    content: 'Root answer',
+  });
+  const r1 = roomManager.addMessage(repairRoomId, {
+    parentId: ra.id,
+    role: 'user',
+    authorName: 'Alice',
+    content: 'Left prompt',
+  });
+  const r1a = roomManager.addMessage(repairRoomId, {
+    parentId: r1.id,
+    role: 'assistant',
+    authorName: 'Model A',
+    modelId: 'google/gemini-2.5-flash',
+    content: 'Left answer',
+  });
+  const r2 = roomManager.addMessage(repairRoomId, {
+    parentId: ra.id,
+    role: 'user',
+    authorName: 'Bob',
+    content: 'Right prompt',
+  });
+  const r2a = roomManager.addMessage(repairRoomId, {
+    parentId: r2.id,
+    role: 'assistant',
+    authorName: 'Model A',
+    modelId: 'google/gemini-2.5-flash',
+    content: 'Right answer',
+  });
+  roomManager.joinRoom(repairRoomId, {
+    ws: { readyState: 1, send: () => {} } as unknown as WebSocket,
+    participant: { clientId: 'viewer_repair', name: 'Bob', color: '#22c55e' },
+    roomId: repairRoomId,
+  });
+  roomManager.setViewedLeaf(repairRoomId, 'viewer_repair', r1a.id);
+  roomManager.deleteMessage(repairRoomId, r1.id);
+  const repairedViewer = roomManager
+    .getOrCreateRoom(repairRoomId)
+    .participants.get('viewer_repair')?.participant.viewedLeafId;
+  if (repairedViewer !== r2a.id) {
+    throw new Error(`Participant view was not repaired after the delete: ${repairedViewer}`);
+  }
+  console.log(
+    '✅ Branch delete trims a side branch, refuses the head, stale chips and live viewers'
+  );
+  console.log('✅ Deleting a message repairs teammates\' views onto the surviving head');
 }
 
 main().catch((err) => {

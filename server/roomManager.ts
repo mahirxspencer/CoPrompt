@@ -13,9 +13,31 @@ import {
 } from '../src/types/room';
 import { persistence } from './persistence';
 import { DEFAULT_CONFIG } from '../src/lib/constants';
+import {
+  collectBranchIds,
+  collectSubtreeIds,
+  getAllBranchLeaves,
+} from '../src/lib/branchUtils';
+import type { DeleteMode } from '../src/types/room';
 
 function generateId(prefix = 'msg'): string {
   return `${prefix}_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
+}
+
+/**
+ * The room head only means something on a branch tip. A fork point, or a node that has
+ * grown children since it was picked, resolves to the newest tip below it so the branch
+ * strip and branch path always have a real branch to show.
+ */
+function resolveBranchTip(messages: MessageNode[], id: string): string | null {
+  const leaves = getAllBranchLeaves(messages);
+  if (leaves.some((leaf) => leaf.id === id)) return id;
+  const subtree = collectSubtreeIds(messages, id);
+  return (
+    leaves
+      .filter((leaf) => subtree.has(leaf.id))
+      .sort((a, b) => b.createdAt - a.createdAt)[0]?.id ?? null
+  );
 }
 
 export class RoomManager {
@@ -33,6 +55,11 @@ export class RoomManager {
         participants: new Map(),
         isGenerating: false,
       };
+      // A persisted head can predate a delete that already moved it, or a manual edit of
+      // the JSON; never start a room with the head on a non-tip.
+      if (room.config.activeLeafId) {
+        room.config.activeLeafId = resolveBranchTip(room.messages, room.config.activeLeafId);
+      }
       this.rooms.set(roomId, room);
     }
     return room;
@@ -252,9 +279,21 @@ export class RoomManager {
     this.broadcastParticipants(roomId);
   }
 
-  public setActiveLeaf(roomId: string, leafId: string): void {
+  public setActiveLeaf(roomId: string, leafId: string, pickWinner = false): string | null {
     const room = this.getOrCreateRoom(roomId);
-    room.config.activeLeafId = leafId;
+    const headId = resolveBranchTip(room.messages, leafId) ?? room.config.activeLeafId ?? null;
+    room.config.activeLeafId = headId;
+
+    // Only an explicit pick may record a winner. Moving the head here - "Sync Everyone
+    // Here", for one - must not relabel whichever card happens to be on that branch.
+    const picked = pickWinner ? room.messages.find((m) => m.id === leafId) : undefined;
+    if (picked?.compareGroupId) {
+      room.config.comparePicks = {
+        ...(room.config.comparePicks || {}),
+        [picked.compareGroupId]: picked.id,
+      };
+    }
+
     this.persistRoom(roomId);
 
     const msg: WsServerMessage = {
@@ -262,6 +301,7 @@ export class RoomManager {
       config: room.config,
     };
     this.broadcastToRoom(roomId, msg);
+    return headId;
   }
 
   public clearHistory(roomId: string): void {
@@ -269,20 +309,157 @@ export class RoomManager {
     room.messages = [];
     room.marginComments = [];
     room.config.activeLeafId = null;
+    room.config.comparePicks = {};
     this.persistRoom(roomId);
+    this.broadcastRoomState(roomId);
+  }
 
-    const stateMsg: WsServerMessage = {
-      type: 'ROOM_STATE',
-      roomId: room.id,
-      config: room.config,
-      messages: room.messages,
-      marginComments: room.marginComments,
-      participants: Array.from(room.participants.values()).map((c) => c.participant),
-      isGenerating: room.isGenerating,
-      generatingBy: room.generatingBy,
-      generatingModel: room.generatingModel,
-    };
-    this.broadcastToRoom(roomId, stateMsg);
+  /**
+   * Deletes a message and everything hanging below it. A turn (user prompt) takes its
+   * replies, the follow-up turns under them and any whispers attached to those nodes;
+   * a whisper has no descendants, so this doubles as retracting a note.
+   *
+   * With mode 'node' only the one message goes: its children are lifted onto its parent,
+   * so the rest of the conversation stays but no longer passes through it.
+   */
+  public deleteMessage(
+    roomId: string,
+    messageId: string,
+    mode: DeleteMode = 'subtree'
+  ): { removed: string[] } | null {
+    const room = this.getOrCreateRoom(roomId);
+    const target = room.messages.find((m) => m.id === messageId);
+    if (!target) return null;
+
+    if (mode === 'node') {
+      // Spliced children keep their place in the tree, one level up.
+      room.messages = room.messages.map((m) =>
+        m.parentId === target.id ? { ...m, parentId: target.parentId } : m
+      );
+    }
+
+    const removed =
+      mode === 'node'
+        ? new Set<string>([target.id])
+        : collectSubtreeIds(room.messages, target.id);
+
+    return this.removeMessages(roomId, removed, `from ${messageId}, ${mode}`);
+  }
+
+  /**
+   * Deletes a whole side branch: every node from its leaf up to (not including) the fork
+   * it grew from, plus the whispers on it. Refused when there is no fork, when the branch
+   * holds the room head, or when a teammate is looking at it - yanking the conversation
+   * out from under someone is never what they clicked.
+   */
+  public deleteBranch(
+    roomId: string,
+    leafId: string
+  ): { removed: string[] } | { refused: string } {
+    const room = this.getOrCreateRoom(roomId);
+    const leaf = room.messages.find((m) => m.id === leafId);
+    if (!leaf || leaf.role === 'whisper') {
+      return { refused: 'That branch no longer exists.' };
+    }
+
+    // A stale chip or a tab left open while a teammate kept running can name a node that
+    // is no longer a tip. Its branch now includes the newer tips below it, so deleting it
+    // would take turns the clicker never saw - including, before this check, the head.
+    const tips = getAllBranchLeaves(room.messages);
+    if (!tips.some((tip) => tip.id === leafId)) {
+      return { refused: 'That branch changed since it was picked; choose it again.' };
+    }
+
+    const branchIds = collectBranchIds(room.messages, leafId);
+    if (branchIds.size === 0) {
+      return { refused: 'That branch has no fork above it; delete its messages instead.' };
+    }
+
+    const root = room.messages.find(
+      (m) => branchIds.has(m.id) && (!m.parentId || !branchIds.has(m.parentId))
+    );
+    if (!root) return { refused: 'That branch no longer exists.' };
+
+    // Guard the set that actually goes, not just the fork-to-leaf path: whispers on the
+    // branch and any subtree below the root go with it.
+    const removed = collectSubtreeIds(room.messages, root.id);
+    if (room.config.activeLeafId && removed.has(room.config.activeLeafId)) {
+      return { refused: 'That branch holds the room head; move the room to another branch.' };
+    }
+    for (const client of room.participants.values()) {
+      const viewed = client.participant.viewedLeafId;
+      if (viewed && removed.has(viewed)) {
+        return { refused: `${client.participant.name} is viewing that branch.` };
+      }
+    }
+
+    const result = this.removeMessages(roomId, removed, `branch from ${root.id}`);
+    return result ?? { refused: 'That branch no longer exists.' };
+  }
+
+  /** Shared delete cleanup: drops the nodes, repairs compare groups, picks and the head. */
+  private removeMessages(
+    roomId: string,
+    removed: Set<string>,
+    logLabel: string
+  ): { removed: string[] } | null {
+    const room = this.getOrCreateRoom(roomId);
+    if (removed.size === 0) return null;
+
+    // The in-flight stream may be writing into the node(s) we are about to drop.
+    if (room.messages.some((m) => removed.has(m.id) && m.isStreaming)) {
+      this.stopGeneration(roomId);
+    }
+
+    const touchedGroups = new Set<string>();
+    for (const m of room.messages) {
+      if (m.compareGroupId && removed.has(m.id)) touchedGroups.add(m.compareGroupId);
+    }
+
+    room.messages = room.messages
+      .filter((m) => !removed.has(m.id))
+      .map((m) => {
+        if (!m.compareGroupId || !touchedGroups.has(m.compareGroupId)) return m;
+        // Only half a comparison is left; render the survivor as a normal reply.
+        const { compareGroupId, ...rest } = m;
+        return rest;
+      });
+
+    if (room.config.comparePicks) {
+      const picks: Record<string, string> = {};
+      for (const [groupId, pickId] of Object.entries(room.config.comparePicks)) {
+        const picked = room.messages.find((m) => m.id === pickId);
+        if (picked?.compareGroupId === groupId) picks[groupId] = pickId;
+      }
+      room.config.comparePicks = picks;
+    }
+
+    room.marginComments = room.marginComments.filter((c) => !removed.has(c.messageId));
+
+    // The head has to stay a branch tip or the branch strip and branch path break. Move it
+    // to the newest surviving tip (the same one getActiveBranchPath falls back to).
+    if (room.config.activeLeafId && removed.has(room.config.activeLeafId)) {
+      const newestLeaf = getAllBranchLeaves(room.messages).sort(
+        (a, b) => b.createdAt - a.createdAt
+      )[0];
+      room.config.activeLeafId = newestLeaf?.id ?? null;
+    }
+    room.participants.forEach((client) => {
+      const viewed = client.participant.viewedLeafId;
+      if (viewed && removed.has(viewed)) {
+        client.participant.viewedLeafId = room.config.activeLeafId;
+      }
+    });
+
+    this.persistRoom(roomId);
+    console.log(
+      `[RoomManager] Deleted ${removed.size} message(s) from room ${roomId} (${logLabel})`
+    );
+
+    this.broadcastParticipants(roomId);
+    this.broadcastRoomState(roomId);
+
+    return { removed: Array.from(removed) };
   }
 
   public setGenerationStatus(
@@ -316,6 +493,25 @@ export class RoomManager {
     }
     this.setGenerationStatus(roomId, false);
     console.log(`[RoomManager] Generation stopped in room ${roomId}`);
+  }
+
+  /** Resends the whole room state; used after bulk tree changes (clear, delete). */
+  private broadcastRoomState(roomId: string): void {
+    const room = this.rooms.get(roomId);
+    if (!room) return;
+
+    const stateMsg: WsServerMessage = {
+      type: 'ROOM_STATE',
+      roomId: room.id,
+      config: room.config,
+      messages: room.messages,
+      marginComments: room.marginComments,
+      participants: Array.from(room.participants.values()).map((c) => c.participant),
+      isGenerating: room.isGenerating,
+      generatingBy: room.generatingBy,
+      generatingModel: room.generatingModel,
+    };
+    this.broadcastToRoom(roomId, stateMsg);
   }
 
   public broadcastParticipants(roomId: string): void {

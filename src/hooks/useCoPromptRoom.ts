@@ -8,7 +8,8 @@ import {
   RoomConfig,
   WsServerMessage,
   WsClientMessage,
-  ApiProviderChoice
+  ApiProviderChoice,
+  DeleteMode
 } from '@/types/room';
 import { DEFAULT_CONFIG } from '@/lib/constants';
 
@@ -23,6 +24,9 @@ interface UseCoPromptRoomReturn {
   connected: boolean;
   viewedLeafId: string | null;
   isFollowingShared: boolean;
+  /** Last refusal from the server (e.g. a branch delete that raced with a teammate). */
+  notice: string | null;
+  dismissNotice: () => void;
   updateConfig: (partial: Partial<RoomConfig>) => void;
   sendMessage: (content: string, role?: 'user' | 'whisper') => void;
   runPrompt: (
@@ -45,7 +49,10 @@ interface UseCoPromptRoomReturn {
     parentCommentId?: string | null
   ) => void;
   resolveMarginComment: (commentId: string, resolved?: boolean) => void;
+  deleteMessage: (messageId: string, mode?: DeleteMode) => void;
+  deleteBranch: (leafId: string) => void;
   setActiveLeaf: (leafId: string) => void;
+  pickWinner: (messageId: string) => void;
   setViewedLeaf: (leafId: string | null) => void;
   returnToSharedBranch: () => void;
   clearHistory: () => void;
@@ -60,15 +67,22 @@ export function useCoPromptRoom(roomId: string, participant: Participant | null)
   const [generatingBy, setGeneratingBy] = useState<string | undefined>();
   const [generatingModel, setGeneratingModel] = useState<string | undefined>();
   const [connected, setConnected] = useState<boolean>(false);
+  // Stored with a sequence so an identical refusal restarts the dismiss timer too.
+  const [noticeState, setNoticeState] = useState<{ seq: number; text: string } | null>(null);
 
   // Local branch viewing state (separate from shared room head config.activeLeafId)
   const [viewedLeafId, setViewedLeafIdState] = useState<string | null>(null);
   const [isFollowingShared, setIsFollowingShared] = useState<boolean>(true);
   const isFollowingRef = useRef<boolean>(true);
+  const viewedLeafRef = useRef<string | null>(null);
 
   useEffect(() => {
     isFollowingRef.current = isFollowingShared;
   }, [isFollowingShared]);
+
+  useEffect(() => {
+    viewedLeafRef.current = viewedLeafId;
+  }, [viewedLeafId]);
 
   const wsRef = useRef<WebSocket | null>(null);
   const reconnectTimeoutRef = useRef<NodeJS.Timeout | null>(null);
@@ -128,7 +142,7 @@ export function useCoPromptRoom(roomId: string, participant: Participant | null)
 
     function handleServerMessage(msg: WsServerMessage) {
       switch (msg.type) {
-        case 'ROOM_STATE':
+        case 'ROOM_STATE': {
           setConfig(msg.config);
           setMessages(msg.messages);
           setMarginComments(msg.marginComments);
@@ -136,10 +150,18 @@ export function useCoPromptRoom(roomId: string, participant: Participant | null)
           setIsGenerating(msg.isGenerating);
           setGeneratingBy(msg.generatingBy);
           setGeneratingModel(msg.generatingModel);
+
+          const ids = new Set(msg.messages.map((m) => m.id));
+          const viewed = viewedLeafRef.current;
           if (isFollowingRef.current) {
+            setViewedLeafIdState(msg.config.activeLeafId);
+          } else if (viewed && !ids.has(viewed)) {
+            // The branch this client was inspecting was deleted; follow the room head.
+            setIsFollowingShared(true);
             setViewedLeafIdState(msg.config.activeLeafId);
           }
           break;
+        }
 
         case 'CONFIG_UPDATED':
           setConfig(msg.config);
@@ -171,7 +193,9 @@ export function useCoPromptRoom(roomId: string, participant: Participant | null)
         case 'STREAM_START':
           setIsGenerating(true);
           setGeneratingBy(msg.generatingBy);
-          setGeneratingModel(msg.modelId);
+          // A compare run starts both models at once and the server already labelled it
+          // "A vs B"; whichever stream reports first must not replace that label.
+          if (!msg.compareGroupId) setGeneratingModel(msg.modelId);
           break;
 
         case 'STREAM_CHUNK':
@@ -229,6 +253,10 @@ export function useCoPromptRoom(roomId: string, participant: Participant | null)
           setMarginComments((prev) =>
             prev.map((c) => (c.id === msg.commentId ? { ...c, resolved: msg.resolved } : c))
           );
+          break;
+
+        case 'DELETE_REFUSED':
+          setNoticeState((prev) => ({ seq: (prev?.seq ?? 0) + 1, text: msg.reason }));
           break;
 
         case 'GENERATION_STATUS':
@@ -333,6 +361,23 @@ export function useCoPromptRoom(roomId: string, participant: Participant | null)
     });
   }, [sendWs]);
 
+  const deleteMessage = useCallback(
+    (messageId: string, mode: DeleteMode = 'subtree') => {
+      sendWs({ type: 'DELETE_MESSAGE', messageId, mode });
+    },
+    [sendWs]
+  );
+
+  const deleteBranch = useCallback(
+    (leafId: string) => {
+      sendWs({ type: 'DELETE_BRANCH', leafId });
+    },
+    [sendWs]
+  );
+
+  // The server moves the head to a real tip and puts this client's view there too, so
+  // the follow-up CONFIG_UPDATED is what settles viewedLeafId. This never records a
+  // compare winner; that is a separate intent (pickWinner).
   const setActiveLeaf = useCallback((leafId: string) => {
     setIsFollowingShared(true);
     setViewedLeafIdState(leafId);
@@ -340,10 +385,12 @@ export function useCoPromptRoom(roomId: string, participant: Participant | null)
       type: 'SET_ACTIVE_LEAF',
       leafId,
     });
-    sendWs({
-      type: 'SET_VIEWED_LEAF',
-      leafId,
-    });
+  }, [sendWs]);
+
+  const pickWinner = useCallback((messageId: string) => {
+    setIsFollowingShared(true);
+    setViewedLeafIdState(messageId);
+    sendWs({ type: 'SET_ACTIVE_LEAF', leafId: messageId, pickWinner: true });
   }, [sendWs]);
 
   const setViewedLeaf = useCallback((leafId: string | null) => {
@@ -370,6 +417,16 @@ export function useCoPromptRoom(roomId: string, participant: Participant | null)
     sendWs({ type: 'CLEAR_HISTORY' });
   }, [sendWs]);
 
+  const dismissNotice = useCallback(() => setNoticeState(null), []);
+  const notice = noticeState?.text ?? null;
+
+  // A refusal is worth reading, not a permanent banner.
+  useEffect(() => {
+    if (!noticeState) return;
+    const timer = setTimeout(() => setNoticeState(null), 6000);
+    return () => clearTimeout(timer);
+  }, [noticeState]);
+
   return {
     config,
     messages,
@@ -381,6 +438,8 @@ export function useCoPromptRoom(roomId: string, participant: Participant | null)
     connected,
     viewedLeafId: effectiveLeafId,
     isFollowingShared,
+    notice,
+    dismissNotice,
     updateConfig,
     sendMessage,
     runPrompt,
@@ -388,7 +447,10 @@ export function useCoPromptRoom(roomId: string, participant: Participant | null)
     retryMessage,
     addMarginComment,
     resolveMarginComment,
+    deleteMessage,
+    deleteBranch,
     setActiveLeaf,
+    pickWinner,
     setViewedLeaf,
     returnToSharedBranch,
     clearHistory,
