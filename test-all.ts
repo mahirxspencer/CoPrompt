@@ -10,6 +10,7 @@ import {
   getSubtreeSizes,
   getDeletableBranchIds,
 } from './src/lib/branchUtils';
+import { buildDeleteCopy } from './src/lib/deleteCopy';
 import { MessageNode, MarginComment } from './src/types/room';
 import { roomManager } from './server/roomManager';
 import { streamSingleModelResponse } from './server/llmStreamer';
@@ -1347,6 +1348,33 @@ async function testTurnDeletion() {
   if (spliceSizes[op.id] !== 3 || spliceSizes[of.id] !== 2 || spliceSizes[ot.id] !== 1) {
     throw new Error(`Subtree sizes are wrong after the splice: ${JSON.stringify(spliceSizes)}`);
   }
+
+  // Both message surfaces use one copy builder; keep its counts and grammar honest.
+  const rootTurnCopy = buildDeleteCopy({ kind: 'turn', subtreeSize: 3, parentId: null });
+  if (!rootTurnCopy.deleteConfirm.includes('the 2 messages after it')) {
+    throw new Error(`Turn delete copy lost its count: ${rootTurnCopy.deleteConfirm}`);
+  }
+  if (!rootTurnCopy.removeOnlyConfirm.includes('become the start of this conversation')) {
+    throw new Error(`Root Only copy should not promise a parent: ${rootTurnCopy.removeOnlyConfirm}`);
+  }
+  const responseCopy = buildDeleteCopy({
+    kind: 'response',
+    subtreeSize: 2,
+    parentId: 'prompt_1',
+    note: "The other model's response stays.",
+    parentNoun: 'prompt',
+  });
+  if (!responseCopy.deleteConfirm.includes("other model's response stays")) {
+    throw new Error(`Compare delete copy lost its sibling note: ${responseCopy.deleteConfirm}`);
+  }
+  if (
+    !responseCopy.removeOnlyConfirm.includes(
+      'The 1 message stays and attaches to the prompt above it'
+    )
+  ) {
+    throw new Error(`Compare Only copy is wrong: ${responseCopy.removeOnlyConfirm}`);
+  }
+  console.log('✅ Delete and Only copy has one owner and keeps counts, roots and siblings straight');
 
   // Removing the head itself falls back to a surviving branch tip.
   roomManager.deleteMessage(onlyRoomId, ot.id, 'node');
