@@ -35,8 +35,8 @@ interface WorkspaceProps {
   currentParticipant: Participant | null;
   viewedLeafId: string | null;
   isFollowingShared: boolean;
-  notice?: string | null;
-  onDismissNotice?: () => void;
+  notice: string | null;
+  onDismissNotice: () => void;
   onSelectLocalBranch: (leafId: string) => void;
   onSyncBranchToAll: (leafId: string) => void;
   onPickWinner: (messageId: string) => void;
@@ -64,7 +64,7 @@ export function Workspace({
   currentParticipant,
   viewedLeafId,
   isFollowingShared,
-  notice = null,
+  notice,
   onDismissNotice,
   onSelectLocalBranch,
   onSyncBranchToAll,
