@@ -11,7 +11,7 @@ import {
   getDeletableBranchIds,
 } from './src/lib/branchUtils';
 import { buildDeleteCopy } from './src/lib/deleteCopy';
-import { MessageNode, MarginComment } from './src/types/room';
+import { MessageNode, MarginComment, Participant } from './src/types/room';
 import { roomManager } from './server/roomManager';
 import { streamSingleModelResponse } from './server/llmStreamer';
 import { estimateCostUsd, summarizeUsage } from './src/lib/pricing';
@@ -87,19 +87,22 @@ function cleanupNewDataFiles(before: Set<string>): number {
   return removed;
 }
 
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** Polls until a socket-driven condition holds, so tests never depend on fixed delays. */
+async function until(label: string, check: () => boolean, timeoutMs = 15000): Promise<void> {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    if (check()) return;
+    await sleep(50);
+  }
+  throw new Error(`Timed out waiting for ${label}`);
+}
+
 // 12. Test fork branch creation and branch deletion end to end over the socket
 async function testBranchCreationAndDeletionOverWs(roomWsUrl: string) {
   console.log('\n--- 12. Testing Fork Branch Creation & Branch Deletion Over the Wire ---');
   const roomId = 'test-branch-wire-' + Date.now();
-  const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
-  const until = async (label: string, check: () => boolean, timeoutMs = 15000) => {
-    const start = Date.now();
-    while (Date.now() - start < timeoutMs) {
-      if (check()) return;
-      await sleep(50);
-    }
-    throw new Error(`Timed out waiting for ${label}`);
-  };
 
   const ws = new WebSocket(roomWsUrl);
   await new Promise<void>((res) => ws.once('open', res));
@@ -292,6 +295,174 @@ async function testBranchCreationAndDeletionOverWs(roomWsUrl: string) {
   ws.close();
 }
 
+// 13. Two clients: a branch a teammate is viewing cannot be deleted until they leave
+async function testTwoClientBranchDeleteRefusal(roomWsUrl: string) {
+  console.log('\n--- 13. Testing Two-Client Branch Delete Refusal ---');
+  const roomId = 'test-two-client-refusal-' + Date.now();
+
+  interface ClientState {
+    messages: MessageNode[];
+    config: any;
+    participants: Participant[];
+    refusals: string[];
+    isGenerating: boolean;
+  }
+
+  async function openClient(clientId: string, name: string) {
+    const ws = new WebSocket(roomWsUrl);
+    const state: ClientState = {
+      messages: [],
+      config: null,
+      participants: [],
+      refusals: [],
+      isGenerating: false,
+    };
+
+    ws.on('message', (raw) => {
+      const data = JSON.parse(raw.toString());
+      switch (data.type) {
+        case 'ROOM_STATE':
+          state.messages = data.messages;
+          state.config = data.config;
+          state.participants = data.participants;
+          state.isGenerating = data.isGenerating;
+          break;
+        case 'CONFIG_UPDATED':
+          state.config = data.config;
+          break;
+        case 'PARTICIPANTS_UPDATED':
+          state.participants = data.participants;
+          break;
+        case 'MESSAGE_ADDED':
+          if (!state.messages.some((m) => m.id === data.message.id)) {
+            state.messages = [...state.messages, data.message];
+          }
+          break;
+        case 'STREAM_CHUNK':
+          state.messages = state.messages.map((m) =>
+            m.id === data.messageId ? { ...m, content: m.content + data.chunk } : m
+          );
+          break;
+        case 'STREAM_END':
+          state.messages = state.messages.map((m) =>
+            m.id === data.messageId
+              ? { ...m, content: data.fullContent, isStreaming: false }
+              : m
+          );
+          break;
+        case 'GENERATION_STATUS':
+          state.isGenerating = data.isGenerating;
+          break;
+        case 'DELETE_REFUSED':
+          state.refusals.push(data.reason);
+          break;
+      }
+    });
+
+    await new Promise<void>((resolve, reject) => {
+      ws.once('open', resolve);
+      ws.once('error', reject);
+    });
+    ws.send(
+      JSON.stringify({
+        type: 'JOIN_ROOM',
+        roomId,
+        participant: { clientId, name, color: '#3b82f6' },
+      })
+    );
+    await until(`${name} joined`, () => state.config !== null);
+    return { ws, state };
+  }
+
+  const alice = await openClient('two_a', 'Alice');
+  const bob = await openClient('two_b', 'Bob');
+
+  alice.ws.send(
+    JSON.stringify({ type: 'RUN_PROMPT', promptText: 'Shared prompt', activeLeafId: null })
+  );
+  await until(
+    'shared answer',
+    () =>
+      !alice.state.isGenerating &&
+      alice.state.messages.length === 2 &&
+      alice.state.messages.filter((m) => m.role === 'assistant').length === 1
+  );
+
+  const sharedPrompt = alice.state.messages.find((m) => m.role === 'user');
+  const sharedAnswer = alice.state.messages.find((m) => m.role === 'assistant');
+  if (!sharedPrompt || !sharedAnswer) throw new Error('Shared turn was not created');
+
+  alice.ws.send(
+    JSON.stringify({
+      type: 'RUN_PROMPT',
+      promptText: 'Forked prompt',
+      activeLeafId: sharedPrompt.id,
+    })
+  );
+  await until(
+    'forked answer',
+    () =>
+      !alice.state.isGenerating &&
+      alice.state.messages.length === 4 &&
+      alice.state.messages.filter((m) => m.role === 'assistant').length === 2
+  );
+
+  const forkedPrompt = alice.state.messages.find((m) => m.content === 'Forked prompt');
+  const forkedAnswer = alice.state.messages.find(
+    (m) => m.role === 'assistant' && m.parentId === forkedPrompt?.id
+  );
+  if (!forkedPrompt || !forkedAnswer) throw new Error('Forked turn was not created');
+
+  // Park the room head on the shared branch; the fork becomes deletable from Alice's view.
+  alice.ws.send(JSON.stringify({ type: 'SET_ACTIVE_LEAF', leafId: sharedAnswer.id }));
+  await until(
+    'head on the shared branch',
+    () => alice.state.config?.activeLeafId === sharedAnswer.id
+  );
+
+  bob.ws.send(JSON.stringify({ type: 'SET_VIEWED_LEAF', leafId: forkedAnswer.id }));
+  await until(
+    'Bob on the forked branch',
+    () =>
+      alice.state.participants.some(
+        (p) => p.clientId === 'two_b' && p.viewedLeafId === forkedAnswer.id
+      )
+  );
+
+  alice.ws.send(JSON.stringify({ type: 'DELETE_BRANCH', leafId: forkedAnswer.id }));
+  await until('refusal that names Bob', () => alice.state.refusals.length > 0);
+  const refusal = alice.state.refusals[0];
+  if (!refusal.includes('Bob is viewing that branch')) {
+    throw new Error(`Branch refusal did not name the viewer: ${refusal}`);
+  }
+  if (!alice.state.messages.some((m) => m.id === forkedAnswer.id)) {
+    throw new Error('The viewed branch was deleted despite the refusal');
+  }
+  console.log('✅ Two clients: deleting a branch a teammate is viewing is refused by name');
+
+  bob.ws.send(JSON.stringify({ type: 'SET_VIEWED_LEAF', leafId: null }));
+  await until(
+    'Bob left the branch',
+    () => !alice.state.participants.find((p) => p.clientId === 'two_b')?.viewedLeafId
+  );
+
+  alice.ws.send(JSON.stringify({ type: 'DELETE_BRANCH', leafId: forkedAnswer.id }));
+  await until(
+    'branch deleted after the viewer left',
+    () => !alice.state.messages.some((m) => m.id === forkedPrompt.id)
+  );
+  if (alice.state.messages.length !== 2) {
+    throw new Error(`Branch delete left ${alice.state.messages.length} messages, expected 2`);
+  }
+  if (alice.state.config?.activeLeafId !== sharedAnswer.id) {
+    throw new Error('Deleting the fork moved the head off the shared branch');
+  }
+  console.log('✅ After the viewer leaves, the same delete succeeds and keeps the head branch');
+
+  alice.ws.close();
+  bob.ws.close();
+}
+
 async function main() {
   const TEST_PORT = await getAvailablePort();
   const roomWsUrl = `ws://localhost:${TEST_PORT}/ws`;
@@ -340,6 +511,7 @@ async function main() {
     await testProviderAwareModelGating();
     await testTurnDeletion();
     await testBranchCreationAndDeletionOverWs(roomWsUrl);
+    await testTwoClientBranchDeleteRefusal(roomWsUrl);
   } catch (err) {
     testError = err;
   } finally {
