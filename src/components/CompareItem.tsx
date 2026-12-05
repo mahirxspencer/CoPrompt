@@ -262,6 +262,7 @@ export function CompareItem({
                         if (confirm(removeOnlyConfirm)) onDeleteMessage(msg.id, 'node');
                       }}
                       className="flex items-center gap-1 rounded-md px-2 py-1 text-[11px] text-gray-400 hover:bg-dark-750 hover:text-amber-300 transition"
+                      aria-label="Remove only this response"
                       title={`Remove only this response and keep the ${removedAfter} message${
                         removedAfter === 1 ? '' : 's'
                       } below it`}
@@ -274,6 +275,7 @@ export function CompareItem({
                       if (confirm(deleteConfirm)) onDeleteMessage(msg.id);
                     }}
                     className="flex items-center gap-1 rounded-md px-2 py-1 text-[11px] text-gray-400 hover:bg-dark-750 hover:text-red-300 transition"
+                    aria-label="Delete this response"
                     title="Delete this response and everything after it in its branch"
                   >
                     <Trash2 className="h-3 w-3" />

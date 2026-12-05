@@ -178,6 +178,54 @@ export function collectBranchIds(messages: MessageNode[], leafId: string): Set<s
 }
 
 /**
+ * The one branch-delete policy: the server enforces this result, and the client uses the
+ * same call to decide whether the trash is worth showing. Keeping the rules here stops
+ * the two sides from drifting apart (a drift that once let a stale chip delete newer turns).
+ */
+export function checkBranchDelete(
+  messages: MessageNode[],
+  leafId: string,
+  activeLeafId: string | null,
+  viewers: Array<{ name: string; leafId?: string | null }> = []
+): { removed: Set<string> } | { refusal: string } {
+  const leaf = messages.find((m) => m.id === leafId);
+  if (!leaf || leaf.role === 'whisper') {
+    return { refusal: 'That branch no longer exists.' };
+  }
+
+  // A stale chip can name a node that has since grown children. Its subtree now reaches
+  // the newer tips, so only a current tip is a branch.
+  const tips = getAllBranchLeaves(messages);
+  if (!tips.some((tip) => tip.id === leafId)) {
+    return { refusal: 'That branch changed since it was picked; choose it again.' };
+  }
+
+  const branchIds = collectBranchIds(messages, leafId);
+  if (branchIds.size === 0) {
+    return { refusal: 'That branch has no fork above it; delete its messages instead.' };
+  }
+
+  const root = messages.find(
+    (m) => branchIds.has(m.id) && (!m.parentId || !branchIds.has(m.parentId))
+  );
+  if (!root) return { refusal: 'That branch no longer exists.' };
+
+  // Guard the set that actually goes, not just the fork-to-leaf path: whispers on the
+  // branch and any subtree below the root go with it.
+  const removed = collectSubtreeIds(messages, root.id);
+  if (activeLeafId && removed.has(activeLeafId)) {
+    return { refusal: 'That branch holds the room head; move the room to another branch.' };
+  }
+  for (const viewer of viewers) {
+    if (viewer.leafId && removed.has(viewer.leafId)) {
+      return { refusal: `${viewer.name} is viewing that branch.` };
+    }
+  }
+
+  return { removed };
+}
+
+/**
  * Assembles LLM context messages strictly excluding whispers and margin comments.
  */
 export function assembleLlmContext(

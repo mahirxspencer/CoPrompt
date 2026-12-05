@@ -14,7 +14,7 @@ import {
 import { persistence } from './persistence';
 import { DEFAULT_CONFIG } from '../src/lib/constants';
 import {
-  collectBranchIds,
+  checkBranchDelete,
   collectSubtreeIds,
   getAllBranchLeaves,
 } from '../src/lib/branchUtils';
@@ -357,43 +357,18 @@ export class RoomManager {
     leafId: string
   ): { removed: string[] } | { refused: string } {
     const room = this.getOrCreateRoom(roomId);
-    const leaf = room.messages.find((m) => m.id === leafId);
-    if (!leaf || leaf.role === 'whisper') {
-      return { refused: 'That branch no longer exists.' };
-    }
-
-    // A stale chip or a tab left open while a teammate kept running can name a node that
-    // is no longer a tip. Its branch now includes the newer tips below it, so deleting it
-    // would take turns the clicker never saw - including, before this check, the head.
-    const tips = getAllBranchLeaves(room.messages);
-    if (!tips.some((tip) => tip.id === leafId)) {
-      return { refused: 'That branch changed since it was picked; choose it again.' };
-    }
-
-    const branchIds = collectBranchIds(room.messages, leafId);
-    if (branchIds.size === 0) {
-      return { refused: 'That branch has no fork above it; delete its messages instead.' };
-    }
-
-    const root = room.messages.find(
-      (m) => branchIds.has(m.id) && (!m.parentId || !branchIds.has(m.parentId))
+    const check = checkBranchDelete(
+      room.messages,
+      leafId,
+      room.config.activeLeafId,
+      Array.from(room.participants.values()).map((client) => ({
+        name: client.participant.name,
+        leafId: client.participant.viewedLeafId,
+      }))
     );
-    if (!root) return { refused: 'That branch no longer exists.' };
+    if ('refusal' in check) return { refused: check.refusal };
 
-    // Guard the set that actually goes, not just the fork-to-leaf path: whispers on the
-    // branch and any subtree below the root go with it.
-    const removed = collectSubtreeIds(room.messages, root.id);
-    if (room.config.activeLeafId && removed.has(room.config.activeLeafId)) {
-      return { refused: 'That branch holds the room head; move the room to another branch.' };
-    }
-    for (const client of room.participants.values()) {
-      const viewed = client.participant.viewedLeafId;
-      if (viewed && removed.has(viewed)) {
-        return { refused: `${client.participant.name} is viewing that branch.` };
-      }
-    }
-
-    const result = this.removeMessages(roomId, removed, `branch from ${root.id}`);
+    const result = this.removeMessages(roomId, check.removed, `branch from ${leafId}`);
     return result ?? { refused: 'That branch no longer exists.' };
   }
 
