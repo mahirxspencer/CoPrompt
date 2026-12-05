@@ -34,7 +34,9 @@ export default function RoomPage() {
   useEffect(() => {
     let name = sessionStorage.getItem('coprompt_user_name') || localStorage.getItem('coprompt_user_name');
     let color = sessionStorage.getItem('coprompt_user_color') || localStorage.getItem('coprompt_user_color');
-    let clientId = sessionStorage.getItem('coprompt_client_id');
+    // Per page load, not per browser session: a duplicated tab or a reload must not
+    // collide with the socket that is already in the room.
+    const clientId = `cli_${generateShortId(8)}`;
     const savedKey = localStorage.getItem('coprompt_api_key') || '';
     const savedProvider = (localStorage.getItem('coprompt_provider') as ApiProviderChoice) || 'auto';
 
@@ -46,11 +48,6 @@ export default function RoomPage() {
       color = getRandomParticipantColor();
       localStorage.setItem('coprompt_user_color', color);
     }
-    if (!clientId) {
-      clientId = `cli_${generateShortId(8)}`;
-      sessionStorage.setItem('coprompt_client_id', clientId);
-    }
-
     setParticipant({
       clientId,
       name,
