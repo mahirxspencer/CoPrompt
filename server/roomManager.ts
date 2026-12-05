@@ -68,7 +68,15 @@ export class RoomManager {
   public joinRoom(roomId: string, client: ConnectedClient): WebSocket | undefined {
     const room = this.getOrCreateRoom(roomId);
     const previous = room.participants.get(client.participant.clientId);
-    room.participants.set(client.participant.clientId, client);
+    // A replacement socket must be protected immediately, not one round trip later:
+    // if the old connection was viewing a branch, keep that view on the participant
+    // until the new client re-announces its own. Otherwise a delete in the gap sees
+    // no viewer and can remove the branch under the reconnecting teammate.
+    const participant = previous?.participant.viewedLeafId
+      ? { ...client.participant, viewedLeafId: previous.participant.viewedLeafId }
+      : client.participant;
+    const connectedClient = { ...client, participant };
+    room.participants.set(client.participant.clientId, connectedClient);
 
     // Send initial ROOM_STATE to the joining client
     const stateMsg: WsServerMessage = {
@@ -82,14 +90,14 @@ export class RoomManager {
       generatingBy: room.generatingBy,
       generatingModel: room.generatingModel,
     };
-    this.sendToClient(client.ws, stateMsg);
+    this.sendToClient(connectedClient.ws, stateMsg);
 
     // Broadcast updated participant list to everyone in the room
     this.broadcastParticipants(roomId);
-    console.log(`[RoomManager] Participant ${client.participant.name} (${client.participant.clientId}) joined room ${roomId}`);
+    console.log(`[RoomManager] Participant ${connectedClient.participant.name} (${connectedClient.participant.clientId}) joined room ${roomId}`);
     // The caller marks this socket as superseded; a late JOIN from it must not reclaim
     // the identity from the connection that replaced it.
-    return previous && previous.ws !== client.ws ? previous.ws : undefined;
+    return previous && previous.ws !== connectedClient.ws ? previous.ws : undefined;
   }
 
   public leaveRoom(roomId: string, clientId: string, ws: WebSocket): void {
