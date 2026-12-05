@@ -11,6 +11,9 @@ if (!fs.existsSync(DATA_DIR)) {
 }
 
 export class Persistence {
+  /** Unreadable files we could not move aside; never overwrite the only copy. */
+  private protectedRooms = new Set<string>();
+
   private getFilePath(roomId: string): string {
     // Sanitize roomId
     const safeId = roomId.replace(/[^a-zA-Z0-9_-]/g, '_');
@@ -57,7 +60,13 @@ export class Persistence {
           fs.renameSync(filePath, backupPath);
           console.error(`[Persistence] Preserved the unreadable room at ${backupPath}`);
         } catch (backupErr) {
-          console.error(`[Persistence] Could not preserve the unreadable room:`, backupErr);
+          // Do not hand back a writable room that would replace the only copy. Saves
+          // for this room are refused until the file is recovered or the process restarts.
+          this.protectedRooms.add(filePath);
+          console.error(
+            `[Persistence] Could not preserve the unreadable room; refusing to overwrite ${filePath}:`,
+            backupErr
+          );
         }
       }
     }
@@ -79,6 +88,12 @@ export class Persistence {
     systemPrompt?: string
   ): void {
     const filePath = this.getFilePath(roomId);
+    if (this.protectedRooms.has(filePath)) {
+      console.error(
+        `[Persistence] Refusing to save room ${roomId}: its previous file is still the only copy.`
+      );
+      return;
+    }
     const data: RoomData = {
       id: roomId,
       config,
@@ -88,10 +103,27 @@ export class Persistence {
     };
     const tmpPath = `${filePath}.tmp`;
     try {
-      // A crash must never leave a half-written room: write the whole file beside the
-      // real one, then swap it in. A failed write leaves the previous room intact.
-      fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), 'utf-8');
+      // A crash must never leave a half-written room: write and fsync the whole file
+      // beside the real one, then swap it in. A failed write leaves the old room intact.
+      const fd = fs.openSync(tmpPath, 'w');
+      try {
+        fs.writeFileSync(fd, JSON.stringify(data, null, 2), 'utf-8');
+        fs.fsyncSync(fd);
+      } finally {
+        fs.closeSync(fd);
+      }
       fs.renameSync(tmpPath, filePath);
+      // Persist the directory entry too where the platform supports it (not Windows).
+      try {
+        const dirFd = fs.openSync(DATA_DIR, 'r');
+        try {
+          fs.fsyncSync(dirFd);
+        } finally {
+          fs.closeSync(dirFd);
+        }
+      } catch {
+        // Directory fsync is unsupported on some platforms; the file itself is synced.
+      }
     } catch (err) {
       try {
         if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
