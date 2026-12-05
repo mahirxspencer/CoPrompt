@@ -9,6 +9,9 @@ export const NOTICE_DURATION_MS = 6000;
 /**
  * A new refusal always gets a new sequence, even when the text is identical, so an
  * identical refusal restarts the banner's lifetime instead of keeping the old timer.
+ * This also covers the race where the old timer's callback is already queued when a
+ * new refusal arrives: clearTimeout cannot remove queued work, but the sequence check
+ * stops that callback from clearing the newer notice.
  */
 export function pushNotice(previous: Notice | null, text: string): Notice {
   return { seq: (previous?.seq ?? 0) + 1, text };

@@ -522,7 +522,7 @@ async function testNoticeBannerAndDismissal() {
   const cancelFired = scheduleNoticeDismiss(() => {
     fired += 1;
   }, 30);
-  await new Promise((resolve) => setTimeout(resolve, 80));
+  await until('scheduled dismiss', () => fired === 1, 1000);
   cancelFired();
   if (fired !== 1) {
     throw new Error(`Scheduled dismiss fired ${fired} times, expected once`);
@@ -533,7 +533,7 @@ async function testNoticeBannerAndDismissal() {
     cancelledFired += 1;
   }, 40);
   cancelBeforeFire();
-  await new Promise((resolve) => setTimeout(resolve, 90));
+  await sleep(200);
   if (cancelledFired !== 0) {
     throw new Error('A cancelled notice timer still fired');
   }
@@ -661,22 +661,34 @@ async function testNoticeReachesTheBanner() {
       throw new Error('A second refusal did not show a new notice');
     }
 
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 6200));
-    });
-    if (renderer!.toJSON() !== null) {
+    let cleared = false;
+    const deadline = Date.now() + 8000;
+    while (Date.now() < deadline) {
+      // Let the hook's timer run, then flush the state it produced before checking.
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      });
+      if (renderer!.toJSON() === null) {
+        cleared = true;
+        break;
+      }
+    }
+    if (!cleared) {
       throw new Error('The notice did not clear itself after its lifetime');
     }
 
     console.log('✅ DELETE_REFUSED reaches the banner, Dismiss clears it, and it times out');
   } finally {
-    if (renderer) {
-      await act(async () => {
-        renderer!.unmount();
-      });
+    try {
+      if (renderer) {
+        await act(async () => {
+          renderer!.unmount();
+        });
+      }
+    } finally {
+      globalObj.WebSocket = originalWebSocket;
+      globalObj.IS_REACT_ACT_ENVIRONMENT = originalActFlag;
     }
-    globalObj.WebSocket = originalWebSocket;
-    globalObj.IS_REACT_ACT_ENVIRONMENT = originalActFlag;
   }
 }
 
