@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { RoomConfig, MessageNode, MarginComment, RoomData } from '../src/types/room';
@@ -15,16 +16,33 @@ export class Persistence {
   private protectedRooms = new Set<string>();
 
   private getFilePath(roomId: string): string {
-    // Sanitize roomId
+    // Canonical room IDs keep their readable filename. Everything else is hashed:
+    // replacing unsafe characters used to map distinct rooms onto one file (a/b and
+    // a b both became a_b), so one room could overwrite another.
+    if (/^[a-z0-9_-]{1,64}$/.test(roomId)) {
+      return path.join(DATA_DIR, `${roomId}.json`);
+    }
+    const digest = crypto.createHash('sha256').update(roomId).digest('hex');
+    return path.join(DATA_DIR, `x_${digest}.json`);
+  }
+
+  /** Read-only path used by rooms saved before the hashed scheme. */
+  private getLegacyFilePath(roomId: string): string {
     const safeId = roomId.replace(/[^a-zA-Z0-9_-]/g, '_');
     return path.join(DATA_DIR, `${safeId}.json`);
   }
 
   public loadRoom(roomId: string): RoomData {
     const filePath = this.getFilePath(roomId);
-    if (fs.existsSync(filePath)) {
+    const legacyPath = this.getLegacyFilePath(roomId);
+    const sourcePath = fs.existsSync(filePath)
+      ? filePath
+      : legacyPath !== filePath && fs.existsSync(legacyPath)
+        ? legacyPath
+        : null;
+    if (sourcePath) {
       try {
-        const raw = fs.readFileSync(filePath, 'utf-8');
+        const raw = fs.readFileSync(sourcePath, 'utf-8');
         const data = JSON.parse(raw);
         const config = { ...DEFAULT_CONFIG, ...(data.config || {}) };
         return {
@@ -56,8 +74,8 @@ export class Persistence {
         // Never silently discard a damaged room: keep the bytes for recovery and let
         // the next save start a clean file.
         try {
-          const backupPath = `${filePath}.corrupt-${Date.now()}`;
-          fs.renameSync(filePath, backupPath);
+          const backupPath = `${sourcePath}.corrupt-${Date.now()}`;
+          fs.renameSync(sourcePath, backupPath);
           console.error(`[Persistence] Preserved the unreadable room at ${backupPath}`);
         } catch (backupErr) {
           // Do not hand back a writable room that would replace the only copy. Saves
