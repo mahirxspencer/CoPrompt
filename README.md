@@ -75,7 +75,7 @@ Set `COPROMPT_DEMO_STREAM=false` to disable the demo stream and return an error 
 | `npm run clean` | Delete test rooms (`test-*`, `tmp-*`) from `data/` |
 | `npm run clean:all` | Delete every room and Yjs doc |
 
-`npm test` starts its own server on a random port with the provider keys blanked, so every prompt in the suite takes the local demo stream and no test can spend credits. It runs 12 sections (multiplayer/Yjs, whisper isolation, margin threads, branching/compare, demo streaming and pricing, Yjs persistence, interrupted-stream recovery, model selectors and clear-during-generation, prompt seeding and export, turn deletion with stale-chip/view-repair rules, and fork branch creation plus branch deletion and same-model compare demotion over the socket), and deletes the room files it created.
+`npm test` starts its own server on a random port with the provider keys blanked, so every prompt in the suite takes the local demo stream and no test can spend credits. It runs 13 sections (multiplayer/Yjs, whisper isolation, margin threads, branching/compare, demo streaming and pricing, Yjs persistence, interrupted-stream recovery, model selectors and clear-during-generation, prompt seeding and export, turn deletion with stale-chip/view-repair rules, fork branch creation plus branch deletion and same-model compare demotion over the socket, and a two-client branch-delete refusal that names the viewer), and deletes the room files it created.
 
 ## Data layout
 
