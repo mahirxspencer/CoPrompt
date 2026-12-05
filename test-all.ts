@@ -690,7 +690,12 @@ async function testNoticeReachesTheBanner(roomWsUrl: string) {
     await act(async () => {
       renderer = TestRenderer.create(React.createElement(Harness));
     });
-    await flushUntil('mounted hook to join', () => Boolean(roomApi?.connected));
+    await flushUntil(
+      'mounted hook to join',
+      () =>
+        Boolean(roomApi?.connected) &&
+        Boolean(roomApi!.participants.some((p) => p.clientId === 'notice_client'))
+    );
 
     builder.send({ type: 'RUN_PROMPT', promptText: 'Shared notice prompt', activeLeafId: null });
     await until('shared notice turn', () => {
@@ -731,14 +736,18 @@ async function testNoticeReachesTheBanner(roomWsUrl: string) {
     );
 
     // Delete the first fork through the real Workspace control while no one holds it.
+    const forkBranchNumber =
+      getAllBranchLeaves(builder.state.messages).findIndex((leaf) => leaf.id === forkedAnswer.id) + 1;
+    if (forkBranchNumber < 1) throw new Error('The fork is not a branch tip');
+    const forkTrashTitle = `Delete Branch #${forkBranchNumber} `;
     await flushUntil('branch delete control', () =>
       renderer!.root
         .findAllByType('button')
-        .some((b) => (b.props.title || '').startsWith('Delete Branch #'))
+        .some((b) => (b.props.title || '').startsWith(forkTrashTitle))
     );
     const branchTrash = renderer!.root
       .findAllByType('button')
-      .find((b) => (b.props.title || '').startsWith('Delete Branch #'))!;
+      .find((b) => (b.props.title || '').startsWith(forkTrashTitle))!;
     await act(async () => {
       branchTrash.props.onClick();
     });
@@ -823,7 +832,10 @@ async function testNoticeReachesTheBanner(roomWsUrl: string) {
       }
     }
     if (!cleared) throw new Error('The notice did not clear itself after its lifetime');
-    if (!builder.state.messages.some((m) => m.id === heldPrompt.id)) {
+    if (
+      !builder.state.messages.some((m) => m.id === heldPrompt.id) ||
+      !builder.state.messages.some((m) => m.id === heldAnswer.id)
+    ) {
       throw new Error(
         `The refused branch was deleted despite the viewer: ${JSON.stringify({
           secondNotice,
