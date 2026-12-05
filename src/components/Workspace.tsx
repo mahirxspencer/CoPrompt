@@ -20,7 +20,7 @@ import {
 import {
   getVisibleBranchMessages,
   getAllBranchLeaves,
-  checkBranchDelete,
+  getDeletableBranchIds,
   getSubtreeSizes,
 } from '@/lib/branchUtils';
 import { MessageItem } from './MessageItem';
@@ -101,18 +101,22 @@ export function Workspace({
 
   // The same policy the server enforces decides whether the trash is worth showing. The
   // local view is included because its SET_VIEWED_LEAF broadcast can still be in flight.
+  const branchViewers = useMemo(
+    () => [
+      ...participants.map((p) => ({ name: p.name, leafId: p.viewedLeafId })),
+      ...(viewedLeafId
+        ? [{ name: currentParticipant?.name ?? 'You', leafId: viewedLeafId }]
+        : []),
+    ],
+    [participants, viewedLeafId, currentParticipant]
+  );
+  const deletableBranchIds = useMemo(
+    () => getDeletableBranchIds(messages, config.activeLeafId, branchViewers),
+    [messages, config.activeLeafId, branchViewers]
+  );
   const branchEntries = useMemo(
-    () =>
-      leaves.map((leaf) => {
-        const check = checkBranchDelete(messages, leaf.id, config.activeLeafId, [
-          ...participants.map((p) => ({ name: p.name, leafId: p.viewedLeafId })),
-          ...(viewedLeafId
-            ? [{ name: currentParticipant?.name ?? 'You', leafId: viewedLeafId }]
-            : []),
-        ]);
-        return { leaf, canDelete: 'removed' in check };
-      }),
-    [leaves, messages, config.activeLeafId, participants, viewedLeafId, currentParticipant]
+    () => leaves.map((leaf) => ({ leaf, canDelete: deletableBranchIds.has(leaf.id) })),
+    [leaves, deletableBranchIds]
   );
 
   const handleScroll = () => {
