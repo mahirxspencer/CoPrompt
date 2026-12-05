@@ -261,7 +261,7 @@ export function Workspace({
                         onDeleteBranch(leaf.id);
                       }
                     }}
-                    className="mr-1.5 rounded p-0.5 text-gray-500 opacity-0 transition hover:bg-dark-700 hover:text-red-400 group-hover:opacity-100"
+                    className="mr-1.5 rounded p-0.5 text-gray-500 opacity-0 transition hover:bg-dark-700 hover:text-red-400 group-hover:opacity-100 focus-visible:opacity-100 [@media(hover:none)]:opacity-100"
                     title={`Delete Branch #${index + 1} back to its fork`}
                   >
                     <Trash2 className="h-3 w-3" />
