@@ -88,9 +88,16 @@ export class RoomManager {
     console.log(`[RoomManager] Participant ${client.participant.name} (${client.participant.clientId}) joined room ${roomId}`);
   }
 
-  public leaveRoom(roomId: string, clientId: string): void {
+  public leaveRoom(roomId: string, clientId: string, ws?: WebSocket): void {
     const room = this.rooms.get(roomId);
     if (!room) return;
+
+    const client = room.participants.get(clientId);
+    if (!client) return;
+    // A reload joins again with the same clientId before the old socket's close event
+    // arrives. Removing by ID alone would delete the replacement and make the new tab
+    // deaf; only the connection that still owns the identity may leave it.
+    if (ws && client.ws !== ws) return;
 
     room.participants.delete(clientId);
     console.log(`[RoomManager] Participant ${clientId} left room ${roomId}`);
@@ -100,6 +107,11 @@ export class RoomManager {
     } else {
       this.broadcastParticipants(roomId);
     }
+  }
+
+  /** True only for the socket that currently owns this participant identity. */
+  public isCurrentConnection(roomId: string, clientId: string, ws: WebSocket): boolean {
+    return this.rooms.get(roomId)?.participants.get(clientId)?.ws === ws;
   }
 
   public updateConfig(roomId: string, partial: Partial<RoomConfig>): void {
