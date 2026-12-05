@@ -88,7 +88,7 @@ data/ydocs/coprompt-room-<roomId>.bin   Yjs state: system instructions + shared 
 data/ydocs/x_<sha256>.bin         Yjs state for any other room ID
 ```
 
-Canonical IDs use lowercase letters, digits, `_` and `-` (up to 64 characters). Room IDs containing anything else are hashed, so `a/b` and `a b` can never share a file. Old sanitized filenames are still read; the next save moves that room to its hashed name.
+Canonical IDs use lowercase letters, digits, `_` and `-` (up to 64 characters). Room IDs containing anything else are hashed, so `a/b` and `a b` can never share a file. Old sanitized room JSON files are read only when their stored `id` matches the requested room; a genuine legacy room moves to its hashed name on the next save. Legacy Yjs filenames cannot prove ownership and are not read.
 
 Rooms are created on first join; there is no database. Room files are written to a synced temp file and renamed into place, so a failed save keeps the previous version. If a room file cannot be read, it is moved to a `.corrupt-<timestamp>` backup and the room starts fresh; inspect that file or restore it as `<roomId>.json` to recover it. Back up or delete the folder to reset.
 

@@ -31,8 +31,8 @@ class YjsPersistence {
 
   private getFilePath(docName: string): string {
     // Same rule as room JSON: readable canonical names, hashed everything else, so
-    // two distinct room IDs cannot share one document. Legacy sanitized names are
-    // still readable but never newly written.
+    // two distinct room IDs cannot share one document. Legacy sanitized Yjs names
+    // cannot prove their room ID, so they are not read.
     if (/^[a-z0-9_-]{1,128}$/.test(docName)) {
       return path.join(DOCS_DIR, `${docName}.bin`);
     }
@@ -40,23 +40,12 @@ class YjsPersistence {
     return path.join(DOCS_DIR, `x_${digest}.bin`);
   }
 
-  private getLegacyFilePath(docName: string): string {
-    const safe = docName.replace(/[^a-zA-Z0-9_-]/g, '_') || 'doc';
-    return path.join(DOCS_DIR, `${safe}.bin`);
-  }
-
   public bindState(docName: string, ydoc: Y.Doc): void {
     this.docs.set(docName, ydoc);
-    const filePath = this.getFilePath(docName);
-    const legacyPath = this.getLegacyFilePath(docName);
-    const sourcePath = fs.existsSync(filePath)
-      ? filePath
-      : legacyPath !== filePath && fs.existsSync(legacyPath)
-        ? legacyPath
-        : null;
+    const sourcePath = this.getFilePath(docName);
 
     try {
-      if (sourcePath) {
+      if (fs.existsSync(sourcePath)) {
         Y.applyUpdate(ydoc, new Uint8Array(fs.readFileSync(sourcePath)));
       }
     } catch (err) {
