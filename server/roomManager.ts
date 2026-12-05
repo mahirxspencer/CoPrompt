@@ -111,11 +111,19 @@ export class RoomManager {
           'Changes to this room cannot be saved. Its previous file is the only copy; stop the server and recover it in data/rooms.',
       });
     }
-    const promptNotice = yjsPersistence.getRecoveryNotice(`coprompt-room-${roomId}`);
+    const promptName = `coprompt-room-${roomId}`;
+    const promptNotice = yjsPersistence.getRecoveryNotice(promptName);
     if (promptNotice) {
       this.sendToClient(connectedClient.ws, {
         type: 'DELETE_REFUSED',
         reason: promptNotice,
+      });
+    }
+    const promptSaveFailure = yjsPersistence.getSaveFailureNotice(promptName);
+    if (promptSaveFailure) {
+      this.sendToClient(connectedClient.ws, {
+        type: 'DELETE_REFUSED',
+        reason: promptSaveFailure,
       });
     }
 
@@ -538,6 +546,11 @@ export class RoomManager {
       generatingModel: room.generatingModel,
     };
     this.broadcastToRoom(roomId, stateMsg);
+  }
+
+  /** Push a non-deletion warning to everyone currently in the room. */
+  public notifyRoom(roomId: string, reason: string): void {
+    this.broadcastToRoom(roomId, { type: 'DELETE_REFUSED', reason });
   }
 
   public broadcastParticipants(roomId: string): void {

@@ -17,15 +17,44 @@ type PersistEntry = {
  * last client disconnects; we also debounce writes on every update so text survives a
  * crash or a restart with clients still connected.
  */
+type RecoveryNotifier = (docName: string, notice: string) => void;
+
 class YjsPersistence {
   private entries: Map<string, PersistEntry> = new Map();
   private docs: Map<string, Y.Doc> = new Map();
   /** Corrupt documents we could not move aside; never overwrite the only copy. */
   private protectedDocs = new Set<string>();
   private recoveryNotices = new Map<string, string>();
+  private saveFailures = new Map<string, string>();
+  private recoveryNotifier: RecoveryNotifier | null = null;
+  private saveFailureNotifier: RecoveryNotifier | null = null;
 
   public getRecoveryNotice(docName: string): string | undefined {
     return this.recoveryNotices.get(docName);
+  }
+
+  /** Lets the room server push a notice when corruption is found after a join. */
+  public setRecoveryNotifier(notifier: RecoveryNotifier | null): void {
+    this.recoveryNotifier = notifier;
+  }
+
+  public setSaveFailureNotifier(notifier: RecoveryNotifier | null): void {
+    this.saveFailureNotifier = notifier;
+  }
+
+  public getSaveFailureNotice(docName: string): string | undefined {
+    return this.saveFailures.get(docName);
+  }
+
+  private recordSaveFailure(docName: string, notice: string): void {
+    const wasNew = !this.saveFailures.has(docName);
+    this.saveFailures.set(docName, notice);
+    if (wasNew) this.saveFailureNotifier?.(docName, notice);
+  }
+
+  private recordRecovery(docName: string, notice: string): void {
+    this.recoveryNotices.set(docName, notice);
+    this.recoveryNotifier?.(docName, notice);
   }
 
   constructor() {
@@ -50,6 +79,24 @@ class YjsPersistence {
   public bindState(docName: string, ydoc: Y.Doc): void {
     this.docs.set(docName, ydoc);
     const sourcePath = this.getFilePath(docName);
+    const legacyPath = path.join(
+      DOCS_DIR,
+      `${docName.replace(/[^a-zA-Z0-9_-]/g, '_')}.bin`
+    );
+
+    // An older sanitized name cannot prove which colliding room it belongs to, so it
+    // is never read. Say so instead of silently presenting an empty document.
+    if (
+      legacyPath !== sourcePath &&
+      !fs.existsSync(sourcePath) &&
+      fs.existsSync(legacyPath) &&
+      !this.recoveryNotices.has(docName)
+    ) {
+      this.recordRecovery(
+        docName,
+        'An older shared prompt document has an ambiguous legacy name, so it was not loaded. If it belongs to this room, recover it manually from data/ydocs.'
+      );
+    }
 
     try {
       if (fs.existsSync(sourcePath)) {
@@ -62,14 +109,14 @@ class YjsPersistence {
       try {
         const backupPath = `${sourcePath}.corrupt-${Date.now()}`;
         fs.renameSync(sourcePath, backupPath);
-        this.recoveryNotices.set(
+        this.recordRecovery(
           docName,
           `The shared prompt document could not be read. A backup was preserved as ${path.basename(backupPath)}; it started fresh.`
         );
         console.error(`[YjsPersistence] Preserved the unreadable doc at ${backupPath}`);
       } catch (backupErr) {
         this.protectedDocs.add(sourcePath);
-        this.recoveryNotices.set(
+        this.recordRecovery(
           docName,
           'The shared prompt document is unreadable and could not be backed up. Saving is paused to protect it; stop the server and recover the file in data/ydocs.'
         );
@@ -118,6 +165,10 @@ class YjsPersistence {
       console.error(
         `[YjsPersistence] Refusing to save doc "${docName}": its previous file is still the only copy.`
       );
+      this.recordSaveFailure(
+        docName,
+        'The shared prompt document cannot be saved. Its previous file is the only copy; stop the server and recover it in data/ydocs.'
+      );
       return;
     }
     const tmpPath = `${filePath}.tmp`;
@@ -142,6 +193,7 @@ class YjsPersistence {
       } catch {
         // Directory fsync is unsupported on some platforms.
       }
+      this.saveFailures.delete(docName);
     } catch (err) {
       try {
         if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
@@ -149,6 +201,10 @@ class YjsPersistence {
         // best-effort cleanup; the previous document is still intact
       }
       console.error(`[YjsPersistence] Failed to save doc "${docName}":`, err);
+      this.recordSaveFailure(
+        docName,
+        'The shared prompt document could not be saved. Changes to it are at risk; free up disk space or check permissions in data/ydocs.'
+      );
     }
   }
 

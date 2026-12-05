@@ -8,6 +8,16 @@ import { yjsPersistence } from './yjsPersistence';
 
 const PORT = parseInt(process.env.PORT || '3001', 10);
 
+// Yjs binds on its own socket, often after the room socket joins. When it discovers
+// corruption, push the warning to the room instead of waiting for another join.
+const notifyPromptRoom = (docName: string, notice: string) => {
+  const prefix = 'coprompt-room-';
+  if (!docName.startsWith(prefix)) return;
+  roomManager.notifyRoom(docName.slice(prefix.length), notice);
+};
+yjsPersistence.setRecoveryNotifier(notifyPromptRoom);
+yjsPersistence.setSaveFailureNotifier(notifyPromptRoom);
+
 const server = http.createServer((req, res) => {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');

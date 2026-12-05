@@ -1883,6 +1883,9 @@ async function testYjsPersistenceRoundTrip() {
   if (unsafeDoc.getText('systemPrompt').toString() !== '') {
     throw new Error('An unsafe Yjs doc name read a canonical room document');
   }
+  if (!yjsPersistence.getRecoveryNotice(legacyUnsafeDoc)?.includes('legacy name')) {
+    throw new Error('An abandoned legacy Yjs document was not reported');
+  }
   canonicalDoc.destroy();
   unsafeDoc.destroy();
   try {
@@ -1901,8 +1904,13 @@ async function testYjsPersistenceRoundTrip() {
   const corruptDocName = `coprompt-room-corrupt-${Date.now()}`;
   const corruptDocPath = path.join(DATA_YDOCS_DIR, `${corruptDocName}.bin`);
   fs.writeFileSync(corruptDocPath, Buffer.from([0xff, 0xff, 0xff, 0xff]));
+  const yjsNotices: string[] = [];
+  yjsPersistence.setRecoveryNotifier((_, notice) => yjsNotices.push(notice));
   const corruptDoc = new Y.Doc();
   yjsPersistence.bindState(corruptDocName, corruptDoc);
+  if (!yjsNotices.some((notice) => notice.includes('shared prompt'))) {
+    throw new Error('Corrupt Yjs discovery did not notify the room');
+  }
   const corruptDocBackups = fs
     .readdirSync(DATA_YDOCS_DIR)
     .filter((file) => file.startsWith(`${corruptDocName}.bin.corrupt-`));
@@ -1919,11 +1927,64 @@ async function testYjsPersistenceRoundTrip() {
   if (corruptRestored.getText('systemPrompt').toString() !== 'recovered prompt') {
     throw new Error('The recovered Yjs doc did not persist');
   }
+
+  const yjsRoomId = corruptDocName.replace(/^coprompt-room-/, '');
+  const yjsJoinNotices: string[] = [];
+  const yjsJoinWs = {
+    readyState: 1,
+    send: (raw: string) => {
+      const message = JSON.parse(raw.toString());
+      if (message.type === 'DELETE_REFUSED') yjsJoinNotices.push(message.reason);
+    },
+  } as unknown as WebSocket;
+  roomManager.joinRoom(yjsRoomId, {
+    ws: yjsJoinWs,
+    participant: { clientId: 'yjs_notice_reader', name: 'Prompt Reader', color: '#8b5cf6' },
+    roomId: yjsRoomId,
+  });
+  if (!yjsJoinNotices.some((notice) => notice.includes('shared prompt'))) {
+    throw new Error('Joining did not surface the Yjs recovery notice');
+  }
+  yjsPersistence.setRecoveryNotifier(null);
   fs.unlinkSync(path.join(DATA_YDOCS_DIR, corruptDocBackups[0]));
   if (fs.existsSync(corruptDocPath)) fs.unlinkSync(corruptDocPath);
   corruptDoc.destroy();
   corruptRestored.destroy();
+
+  // A failed Yjs write must be visible both to the room and to the next joiner.
+  const saveFailDocName = `coprompt-room-savefail-${Date.now()}`;
+  const saveFailDocPath = path.join(DATA_YDOCS_DIR, `${saveFailDocName}.bin`);
+  const saveFailDoc = new Y.Doc();
+  yjsPersistence.bindState(saveFailDocName, saveFailDoc);
+  saveFailDoc.getText('systemPrompt').insert(0, 'before failure');
+  await yjsPersistence.writeState(saveFailDocName, saveFailDoc);
+  const saveFailNotices: string[] = [];
+  yjsPersistence.setSaveFailureNotifier((_, notice) => saveFailNotices.push(notice));
+  const realRenameAgain = fs.renameSync;
+  (fs as any).renameSync = () => {
+    throw new Error('simulated Yjs save failure');
+  };
+  try {
+    saveFailDoc.getText('systemPrompt').insert(16, ' after failure');
+    await yjsPersistence.writeState(saveFailDocName, saveFailDoc);
+  } finally {
+    (fs as any).renameSync = realRenameAgain;
+  }
+  if (!saveFailNotices.some((notice) => notice.includes('could not be saved'))) {
+    throw new Error('A failed Yjs save did not notify the room');
+  }
+  if (!yjsPersistence.getSaveFailureNotice(saveFailDocName)?.includes('could not be saved')) {
+    throw new Error('A later joiner would not see the failed Yjs save');
+  }
+  await yjsPersistence.writeState(saveFailDocName, saveFailDoc);
+  if (yjsPersistence.getSaveFailureNotice(saveFailDocName)) {
+    throw new Error('A successful Yjs save did not clear the failure');
+  }
+  yjsPersistence.setSaveFailureNotifier(null);
+  fs.unlinkSync(saveFailDocPath);
+  saveFailDoc.destroy();
   console.log('✅ A corrupt Yjs document is preserved before a fresh one is written');
+  console.log('✅ A failed Yjs save is reported and clears after a successful write');
 }
 
 // 7. Test interrupted-stream recovery, in-place retry, and room-file safety
@@ -1985,6 +2046,28 @@ async function testInterruptedStreamRecovery() {
   }
   if (fs.existsSync(`${atomicPath}.tmp`)) {
     throw new Error('A failed write left its temp file behind');
+  }
+
+  // A sync failure must also leave the old bytes and no temp file.
+  const realFsyncSync = fs.fsyncSync;
+  (fs as any).fsyncSync = () => {
+    throw new Error('simulated fsync failure');
+  };
+  try {
+    persistence.saveRoom(
+      atomicRoomId,
+      { ...DEFAULT_CONFIG },
+      [{ ...oldMessage, id: 'msg_atomic_fsync_fail', content: 'Must not replace' }],
+      []
+    );
+  } finally {
+    (fs as any).fsyncSync = realFsyncSync;
+  }
+  if (fs.readFileSync(atomicPath, 'utf-8') !== beforeFailedSave) {
+    throw new Error('A failed fsync replaced the previous room file');
+  }
+  if (fs.existsSync(`${atomicPath}.tmp`)) {
+    throw new Error('A failed fsync left its temp file behind');
   }
   fs.unlinkSync(atomicPath);
 
