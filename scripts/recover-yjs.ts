@@ -63,7 +63,7 @@ function describeFile(fileName: string): string {
       : 'not a room prompt document';
   }
   const hasRoomFile = listFiles(ROOMS_DIR).some((file) => isRoomFileFor(file, roomId));
-  return `room "${roomId}" (${hasRoomFile ? 'room file present' : 'no saved room file'})`;
+  return `room "${roomId}" (${hasRoomFile ? 'room file present' : 'no matching room file'})`;
 }
 
 function artifactLabel(fileName: string): string | null {
