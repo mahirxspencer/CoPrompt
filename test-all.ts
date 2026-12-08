@@ -1294,14 +1294,25 @@ function testCleanDataScript() {
     writeRoom(`x_${hash('a b')}.json`, 'a b');
     // A preserved file keeps the id of the room it really belongs to.
     writeRoom(`x_${hash('test-foreign')}.json.foreign-1`, 'real');
-    // Nothing readable names the owner of a damaged hashed backup, so it must stay.
+    // Nothing readable names the owner of a damaged backup, so it must stay, hashed or not.
     writeRoom(`x_${hash('test-c')}.json.corrupt-1`, '', '{not json');
+    writeRoom('test-unreadable.json', '', '{not json');
+    writeRoom('test-unreadable.json.corrupt-1', '', '{not json');
+    writeRoom('test-legacy.json.foreign-1', '', '{not json');
 
     writeDoc('coprompt-room-test-plain.bin');
     writeDoc('coprompt-room-test-tmp.bin.tmp');
     writeDoc(`x_${hash('coprompt-room-test-a/b')}.bin`);
+    writeDoc(`x_${hash('coprompt-room-test-a/b')}.bin.tmp`);
+    writeDoc(`x_${hash('coprompt-room-test-a/b')}.bin.corrupt-9`);
     writeDoc('coprompt-room-real.bin');
     writeDoc(`x_${hash('coprompt-room-a b')}.bin`);
+    writeDoc(`x_${hash('coprompt-room-a b')}.bin.tmp`);
+    // The room's JSON is unreadable but kept, so its document must stay too.
+    writeDoc('coprompt-room-test-unreadable.bin');
+    // No room file names these: a canonical orphan goes, a hashed one cannot be proven.
+    writeDoc('coprompt-room-test-orphan.bin');
+    writeDoc(`x_${hash('coprompt-room-test-orphan-hashed')}.bin`);
 
     let refused = false;
     try {
@@ -1313,11 +1324,17 @@ function testCleanDataScript() {
       throw new Error('The cleanup script deleted every room without --force');
     }
 
-    execFileSync(process.execPath, [scriptPath], { cwd: fixture, stdio: 'pipe' });
+    const cleanOutput = execFileSync(process.execPath, [scriptPath], {
+      cwd: fixture,
+      encoding: 'utf-8',
+    });
 
     const roomsLeft = fs.readdirSync(roomsDir).sort();
     const expectedRooms = [
       'real.json',
+      'test-legacy.json.foreign-1',
+      'test-unreadable.json',
+      'test-unreadable.json.corrupt-1',
       `x_${hash('a b')}.json`,
       `x_${hash('test-c')}.json.corrupt-1`,
       `x_${hash('test-foreign')}.json.foreign-1`,
@@ -1327,11 +1344,24 @@ function testCleanDataScript() {
     }
 
     const docsLeft = fs.readdirSync(docsDir).sort();
-    const expectedDocs = ['coprompt-room-real.bin', `x_${hash('coprompt-room-a b')}.bin`].sort();
+    const expectedDocs = [
+      'coprompt-room-real.bin',
+      'coprompt-room-test-unreadable.bin',
+      `x_${hash('coprompt-room-a b')}.bin`,
+      `x_${hash('coprompt-room-a b')}.bin.tmp`,
+      `x_${hash('coprompt-room-test-orphan-hashed')}.bin`,
+    ].sort();
     if (docsLeft.join('|') !== expectedDocs.join('|')) {
       throw new Error(`npm run clean left the wrong Yjs docs: ${docsLeft.join(', ')}`);
     }
+    if (!cleanOutput.includes('could not be read')) {
+      throw new Error('Cleanup did not report the room files it could not attribute');
+    }
+    if (!cleanOutput.includes('cannot be attributed to a test room')) {
+      throw new Error('Cleanup did not report the Yjs docs it could not attribute');
+    }
     console.log('✅ Hashed test rooms and their Yjs docs are cleaned; real rooms are kept');
+    console.log('✅ Unreadable backups stay with their Yjs doc and are reported, not guessed at');
 
     execFileSync(process.execPath, [scriptPath, '--all', '--force'], {
       cwd: fixture,
@@ -1915,6 +1945,34 @@ async function testYjsPersistenceRoundTrip() {
   } catch {
     // best-effort cleanup
   }
+
+  // A stale doc's destroy must not unregister the doc bound after it under the same
+  // name; otherwise the replacement's edits would never reach disk.
+  const reboundDocName = `coprompt-room-rebind-${Date.now()}`;
+  const staleDoc = new Y.Doc();
+  const reboundDoc = new Y.Doc();
+  yjsPersistence.bindState(reboundDocName, staleDoc);
+  yjsPersistence.bindState(reboundDocName, reboundDoc);
+  staleDoc.destroy();
+  reboundDoc.getText('systemPrompt').insert(0, 'rebound doc');
+  yjsPersistence.flushAll();
+  const reboundPath = path.join(DATA_YDOCS_DIR, `${reboundDocName}.bin`);
+  if (!fs.existsSync(reboundPath)) {
+    throw new Error('A stale destroy unregistered the doc that replaced it');
+  }
+  const reboundRestored = new Y.Doc();
+  Y.applyUpdate(reboundRestored, new Uint8Array(fs.readFileSync(reboundPath)));
+  if (reboundRestored.getText('systemPrompt').toString() !== 'rebound doc') {
+    throw new Error('The replacement doc was not saved after a stale destroy');
+  }
+  reboundRestored.destroy();
+  reboundDoc.destroy();
+  try {
+    fs.unlinkSync(reboundPath);
+  } catch {
+    // best-effort cleanup
+  }
+  console.log('✅ A stale document destroy leaves the replacement doc writable');
 
   // Yjs docs use the same collision-free naming: two distinct room IDs must not share
   // a shared-prompt document.

@@ -92,7 +92,7 @@ data/ydocs/<name>.bin.corrupt-<timestamp>   preserved unreadable Yjs doc, if any
 
 Canonical IDs use lowercase letters, digits, `_` and `-` (up to 64 characters). Room IDs containing anything else are hashed, so `a/b` and `a b` can never share a file. Old sanitized room JSON files are read only when their stored `id` matches the requested room; a genuine legacy room moves to its hashed name on the next save. Legacy Yjs filenames cannot prove ownership and are not read; when one is found, the room notices it and points at the manual recovery location.
 
-`npm run clean` finds a hashed test room by reading the id stored in its JSON and removes that room's Yjs document with it. A hashed file whose id cannot be read, such as a damaged backup, is left for `npm run clean:all`, because its owner cannot be proven.
+`npm run clean` deletes a room only when the id stored in its JSON proves it is a `test-*`/`tmp-*` room, and removes that room's Yjs document with it. A file whose id cannot be read, such as a damaged backup, is kept with its Yjs document for `npm run clean:all`, because its owner cannot be proven; the script reports what it kept.
 
 Rooms are created on first join; there is no database. Room JSON and Yjs documents are written to a synced temp file and renamed into place, so a failed save keeps the previous version. If a file cannot be read, or a room file's stored `id` belongs to another room, it is moved to a preserved backup and the room starts fresh; inspect that file or restore it to recover it. When a file cannot even be moved aside, saves for that room are refused so the only copy is never overwritten. Back up or delete the folder to reset.
 
