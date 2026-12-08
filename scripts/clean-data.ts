@@ -15,8 +15,8 @@ import {
   ROOM_FILE_PATTERN,
   dataPath,
   docFileName,
+  isRoomFileFor,
   promptDocName,
-  roomFileName,
   roomIdFromDocFile,
 } from '../server/storagePaths';
 
@@ -89,12 +89,8 @@ for (const roomId of removedRoomIds) {
 }
 
 /** True when the room still has a room file, even one whose id could not be read. */
-const roomFileExists = (roomId: string) => {
-  const base = roomFileName(roomId);
-  return listFiles(ROOMS_DIR).some(
-    (file) => file === base || (file.startsWith(`${base}.`) && ROOM_FILE_PATTERN.test(file))
-  );
-};
+const roomFileExists = (roomId: string) =>
+  listFiles(ROOMS_DIR).some((file) => isRoomFileFor(file, roomId));
 
 for (const file of listFiles(YDOCS_DIR)) {
   if (!DOC_FILE_PATTERN.test(file) || removedDocs.has(file)) continue;

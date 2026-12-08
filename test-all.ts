@@ -1327,6 +1327,7 @@ function testCleanDataScript() {
   const scriptPath = path.resolve(projectRoot, 'scripts', 'clean-data.ts');
   // Canonical as a Yjs document name (<=128) but too long for a readable room JSON (>64).
   const longTestRoom = 'test-' + 'a'.repeat(70);
+  const longLegacyTestRoom = 'test-' + 'b'.repeat(70);
   const writeRoom = (file: string, contents: string | { id: string }) =>
     fs.writeFileSync(
       path.join(roomsDir, file),
@@ -1339,9 +1340,11 @@ function testCleanDataScript() {
     testRooms: string[];
     realRooms: string[];
     longRooms: string[];
+    legacyLongRooms: string[];
     testDocs: string[];
     realDocs: string[];
     longDocs: string[];
+    legacyLongDocs: string[];
   }
 
   try {
@@ -1359,7 +1362,7 @@ const Y = require(${JSON.stringify(asModulePath(path.join(projectRoot, 'node_mod
 const roomsDir = path.join(process.cwd(), 'data', 'rooms');
 const docsDir = path.join(process.cwd(), 'data', 'ydocs');
 const list = (dir) => (fs.existsSync(dir) ? fs.readdirSync(dir) : []);
-const manifest = { testRooms: [], realRooms: [], longRooms: [], testDocs: [], realDocs: [], longDocs: [] };
+const manifest = { testRooms: [], realRooms: [], longRooms: [], legacyLongRooms: [], testDocs: [], realDocs: [], longDocs: [], legacyLongDocs: [] };
 const saveRoom = (id, kind) => {
   const before = new Set(list(roomsDir));
   persistence.saveRoom(id, {}, [], [], '');
@@ -1378,11 +1381,13 @@ saveRoom('test-clean-hashed/a b', 'test');
 saveRoom('clean-fixture real', 'real');
 saveRoom('clean-fixture/a b', 'real');
 saveRoom(${JSON.stringify(longTestRoom)}, 'long');
+saveRoom(${JSON.stringify(longLegacyTestRoom)}, 'legacyLong');
 saveDoc('test-clean-canonical', 'test');
 saveDoc('test-clean-hashed/a b', 'test');
 saveDoc('clean-fixture real', 'real');
 saveDoc('clean-fixture/a b', 'real');
 saveDoc(${JSON.stringify(longTestRoom)}, 'long');
+saveDoc(${JSON.stringify(longLegacyTestRoom)}, 'legacyLong');
 console.log(JSON.stringify(manifest));
 `;
     const manifest = JSON.parse(
@@ -1395,9 +1400,11 @@ console.log(JSON.stringify(manifest));
       manifest.testRooms.length !== 2 ||
       manifest.realRooms.length !== 2 ||
       manifest.longRooms.length !== 1 ||
+      manifest.legacyLongRooms.length !== 1 ||
       manifest.testDocs.length !== 2 ||
       manifest.realDocs.length !== 2 ||
-      manifest.longDocs.length !== 1
+      manifest.longDocs.length !== 1 ||
+      manifest.legacyLongDocs.length !== 1
     ) {
       throw new Error(`Fixture writer produced an unexpected manifest: ${JSON.stringify(manifest)}`);
     }
@@ -1414,6 +1421,17 @@ console.log(JSON.stringify(manifest));
       throw new Error(`Long-room fixture used unexpected names: ${longRoomFile}, ${longDocFile}`);
     }
     writeRoom(longRoomFile, '{not json');
+    // A room saved before hashing can have a readable legacy name even though its
+    // current name is hashed; keeping that file must keep its document too.
+    const legacyLongFile = legacyRoomFileName(longLegacyTestRoom);
+    if (manifest.legacyLongRooms[0] === legacyLongFile) {
+      throw new Error('The long legacy-room fixture was not written under its hashed name');
+    }
+    fs.renameSync(
+      path.join(roomsDir, manifest.legacyLongRooms[0]),
+      path.join(roomsDir, legacyLongFile)
+    );
+    writeRoom(legacyLongFile, '{not json');
     writeRoom('test-broken.json', '{not json');
     writeRoom('test-broken.json.corrupt-1', '{not json');
     writeRoom('test-state.json.foreign-1', { id: 'clean-fixture real' });
@@ -1449,6 +1467,7 @@ console.log(JSON.stringify(manifest));
     const expectedRooms = [
       ...manifest.realRooms,
       ...manifest.longRooms,
+      legacyLongFile,
       'test-broken.json',
       'test-broken.json.corrupt-1',
       'test-state.json.foreign-1',
@@ -1462,6 +1481,7 @@ console.log(JSON.stringify(manifest));
     const expectedDocs = [
       ...manifest.realDocs,
       ...manifest.longDocs,
+      ...manifest.legacyLongDocs,
       'coprompt-room-test-broken.bin',
       `x_${'a'.repeat(64)}.bin`,
       `${manifest.realDocs[0]}.tmp`,
@@ -1478,7 +1498,7 @@ console.log(JSON.stringify(manifest));
     }
     console.log('✅ Real-writer hashed test rooms and their Yjs docs are cleaned; real rooms stay');
     console.log('✅ Unreadable backups stay with their Yjs doc and are reported, not guessed at');
-    console.log('✅ A kept long-ID room still keeps its canonical Yjs document');
+    console.log('✅ A kept long-ID room keeps its canonical Yjs document, hashed or legacy');
 
     execFileSync(process.execPath, [tsxCli, scriptPath, '--all', '--force'], {
       cwd: fixture,
@@ -1537,13 +1557,23 @@ function testYjsRecoveryScript() {
     path.join(docsDir, `x_${'a'.repeat(64)}.bin`),
     Buffer.from(Y.encodeStateAsUpdate(new Y.Doc()))
   );
-  // A document whose room has a saved file should say so instead of looking orphaned.
+  // A document whose room has a saved file should say so instead of looking orphaned,
+  // including when a long room's readable file predates the hashed scheme.
   fs.writeFileSync(
     path.join(roomsDir, 'saved-room.json'),
     JSON.stringify({ id: 'saved-room' })
   );
   fs.writeFileSync(
     path.join(docsDir, 'coprompt-room-saved-room.bin'),
+    Buffer.from(Y.encodeStateAsUpdate(new Y.Doc()))
+  );
+  const longSavedRoom = 'saved-' + 'c'.repeat(70);
+  fs.writeFileSync(
+    path.join(roomsDir, legacyRoomFileName(longSavedRoom)),
+    JSON.stringify({ id: longSavedRoom })
+  );
+  fs.writeFileSync(
+    path.join(docsDir, docFileName(promptDocName(longSavedRoom))),
     Buffer.from(Y.encodeStateAsUpdate(new Y.Doc()))
   );
 
@@ -1553,7 +1583,8 @@ function testYjsRecoveryScript() {
       !listed.includes(legacyName) ||
       !listed.includes('no saved room file') ||
       !listed.includes('hashed name (owner unknown)') ||
-      !listed.includes('room "saved-room" (room file present)')
+      !listed.includes('room "saved-room" (room file present)') ||
+      !listed.includes(`room "${longSavedRoom}" (room file present)`)
     ) {
       throw new Error('Recovery list did not identify the documents');
     }

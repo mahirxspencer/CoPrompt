@@ -42,6 +42,17 @@ export function legacyRoomFileName(roomId: string): string {
   return `${roomId.replace(/[^a-zA-Z0-9_-]/g, '_')}.json`;
 }
 
+/**
+ * True when a file is this room's saved JSON under its current or legacy name,
+ * including the temp and preserved backups that sit beside either one.
+ */
+export function isRoomFileFor(fileName: string, roomId: string): boolean {
+  return [roomFileName(roomId), legacyRoomFileName(roomId)].some(
+    (base) =>
+      fileName === base || (fileName.startsWith(`${base}.`) && ROOM_FILE_PATTERN.test(fileName))
+  );
+}
+
 /** Yjs document name for a room's shared prompt. */
 export function promptDocName(roomId: string): string {
   return `${PROMPT_DOC_PREFIX}${roomId}`;
