@@ -16,8 +16,8 @@ import {
   dataPath,
   docFileBase,
   docFileName,
+  isRoomFileFor,
   promptDocName,
-  roomFileName,
   roomIdFromDocFile,
 } from '../server/storagePaths';
 
@@ -62,7 +62,7 @@ function describeFile(fileName: string): string {
       ? 'hashed name (owner unknown)'
       : 'not a room prompt document';
   }
-  const hasRoomFile = fs.existsSync(path.join(ROOMS_DIR, roomFileName(roomId)));
+  const hasRoomFile = listFiles(ROOMS_DIR).some((file) => isRoomFileFor(file, roomId));
   return `room "${roomId}" (${hasRoomFile ? 'room file present' : 'no saved room file'})`;
 }
 
