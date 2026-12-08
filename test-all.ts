@@ -1,5 +1,4 @@
 import { spawn, execFileSync, execSync } from 'child_process';
-import crypto from 'crypto';
 import net from 'net';
 import os from 'os';
 import WebSocket from 'ws';
@@ -1276,43 +1275,94 @@ function testCleanDataScript() {
   const fixture = fs.mkdtempSync(path.join(os.tmpdir(), 'coprompt-clean-'));
   const roomsDir = path.join(fixture, 'data', 'rooms');
   const docsDir = path.join(fixture, 'data', 'ydocs');
+  const projectRoot = process.cwd();
   fs.mkdirSync(roomsDir, { recursive: true });
   fs.mkdirSync(docsDir, { recursive: true });
 
-  const scriptPath = path.resolve(process.cwd(), 'scripts', 'clean-data.mjs');
-  const hash = (value: string) => crypto.createHash('sha256').update(value).digest('hex');
-  const writeRoom = (file: string, id: string, raw?: string) =>
-    fs.writeFileSync(path.join(roomsDir, file), raw ?? JSON.stringify({ id, messages: [] }));
+  const scriptPath = path.resolve(projectRoot, 'scripts', 'clean-data.mjs');
+  const writeRoom = (file: string, contents: string | { id: string }) =>
+    fs.writeFileSync(
+      path.join(roomsDir, file),
+      typeof contents === 'string' ? contents : JSON.stringify(contents)
+    );
   const writeDoc = (file: string) =>
     fs.writeFileSync(path.join(docsDir, file), Buffer.from([0, 0]));
 
-  try {
-    writeRoom('test-plain.json', 'test-plain');
-    writeRoom('test-tmp.json.tmp', 'test-tmp');
-    writeRoom(`x_${hash('test-a/b')}.json`, 'test-a/b');
-    writeRoom('real.json', 'real');
-    writeRoom(`x_${hash('a b')}.json`, 'a b');
-    // A preserved file keeps the id of the room it really belongs to.
-    writeRoom(`x_${hash('test-foreign')}.json.foreign-1`, 'real');
-    // Nothing readable names the owner of a damaged backup, so it must stay, hashed or not.
-    writeRoom(`x_${hash('test-c')}.json.corrupt-1`, '', '{not json');
-    writeRoom('test-unreadable.json', '', '{not json');
-    writeRoom('test-unreadable.json.corrupt-1', '', '{not json');
-    writeRoom('test-legacy.json.foreign-1', '', '{not json');
+  interface FixtureManifest {
+    testRooms: string[];
+    realRooms: string[];
+    testDocs: string[];
+    realDocs: string[];
+  }
 
-    writeDoc('coprompt-room-test-plain.bin');
-    writeDoc('coprompt-room-test-tmp.bin.tmp');
-    writeDoc(`x_${hash('coprompt-room-test-a/b')}.bin`);
-    writeDoc(`x_${hash('coprompt-room-test-a/b')}.bin.tmp`);
-    writeDoc(`x_${hash('coprompt-room-test-a/b')}.bin.corrupt-9`);
-    writeDoc('coprompt-room-real.bin');
-    writeDoc(`x_${hash('coprompt-room-a b')}.bin`);
-    writeDoc(`x_${hash('coprompt-room-a b')}.bin.tmp`);
-    // The room's JSON is unreadable but kept, so its document must stay too.
-    writeDoc('coprompt-room-test-unreadable.bin');
-    // No room file names these: a canonical orphan goes, a hashed one cannot be proven.
+  try {
+    // Create the hashed/plain artifacts with the real persistence code rather than a
+    // copy of its naming rule: if storage naming changes, this fixture changes with it
+    // and the cleanup script has to keep up or this section fails.
+    const tsxCli = path.join(projectRoot, 'node_modules', 'tsx', 'dist', 'cli.mjs');
+    const asModulePath = (target: string) => target.replace(/\\/g, '/');
+    const writerCode = `
+const fs = require('fs');
+const path = require('path');
+const { persistence } = require(${JSON.stringify(asModulePath(path.join(projectRoot, 'server', 'persistence.ts')))});
+const { yjsPersistence } = require(${JSON.stringify(asModulePath(path.join(projectRoot, 'server', 'yjsPersistence.ts')))});
+const Y = require(${JSON.stringify(asModulePath(path.join(projectRoot, 'node_modules', 'yjs')))});
+const roomsDir = path.join(process.cwd(), 'data', 'rooms');
+const docsDir = path.join(process.cwd(), 'data', 'ydocs');
+const list = (dir) => (fs.existsSync(dir) ? fs.readdirSync(dir) : []);
+const manifest = { testRooms: [], realRooms: [], testDocs: [], realDocs: [] };
+const saveRoom = (id, kind) => {
+  const before = new Set(list(roomsDir));
+  persistence.saveRoom(id, {}, [], [], '');
+  manifest[kind + 'Rooms'].push(...list(roomsDir).filter((file) => !before.has(file)));
+};
+const saveDoc = (id, kind) => {
+  const before = new Set(list(docsDir));
+  const doc = new Y.Doc();
+  yjsPersistence.bindState('coprompt-room-' + id, doc);
+  doc.getText('systemPrompt').insert(0, 'fixture ' + id);
+  yjsPersistence.flushAll();
+  manifest[kind + 'Docs'].push(...list(docsDir).filter((file) => !before.has(file)));
+};
+saveRoom('test-clean-canonical', 'test');
+saveRoom('test-clean-hashed/a b', 'test');
+saveRoom('clean-fixture real', 'real');
+saveRoom('clean-fixture/a b', 'real');
+saveDoc('test-clean-canonical', 'test');
+saveDoc('test-clean-hashed/a b', 'test');
+saveDoc('clean-fixture real', 'real');
+saveDoc('clean-fixture/a b', 'real');
+console.log(JSON.stringify(manifest));
+`;
+    const manifest = JSON.parse(
+      execFileSync(process.execPath, [tsxCli, '-e', writerCode], {
+        cwd: fixture,
+        encoding: 'utf-8',
+      }).trim()
+    ) as FixtureManifest;
+    if (
+      manifest.testRooms.length !== 2 ||
+      manifest.realRooms.length !== 2 ||
+      manifest.testDocs.length !== 2 ||
+      manifest.realDocs.length !== 2
+    ) {
+      throw new Error(`Fixture writer produced an unexpected manifest: ${JSON.stringify(manifest)}`);
+    }
+
+    // States the writer never produces but recovery does: damaged and preserved files,
+    // plus temp/corrupt variants beside a doc.
+    const hashedRealRoom = manifest.realRooms.find((file) => file.startsWith('x_'));
+    if (!hashedRealRoom) throw new Error('Fixture writer did not create a hashed real room');
+    writeRoom('test-broken.json', '{not json');
+    writeRoom('test-broken.json.corrupt-1', '{not json');
+    writeRoom('test-state.json.foreign-1', { id: 'clean-fixture real' });
+    writeRoom(`${hashedRealRoom}.corrupt-1`, '{not json');
+    writeDoc('coprompt-room-test-broken.bin');
     writeDoc('coprompt-room-test-orphan.bin');
-    writeDoc(`x_${hash('coprompt-room-test-orphan-hashed')}.bin`);
+    writeDoc(`x_${'a'.repeat(64)}.bin`);
+    writeDoc(`${manifest.testDocs[0]}.tmp`);
+    writeDoc(`${manifest.testDocs[0]}.corrupt-9`);
+    writeDoc(`${manifest.realDocs[0]}.tmp`);
 
     let refused = false;
     try {
@@ -1331,13 +1381,11 @@ function testCleanDataScript() {
 
     const roomsLeft = fs.readdirSync(roomsDir).sort();
     const expectedRooms = [
-      'real.json',
-      'test-legacy.json.foreign-1',
-      'test-unreadable.json',
-      'test-unreadable.json.corrupt-1',
-      `x_${hash('a b')}.json`,
-      `x_${hash('test-c')}.json.corrupt-1`,
-      `x_${hash('test-foreign')}.json.foreign-1`,
+      ...manifest.realRooms,
+      'test-broken.json',
+      'test-broken.json.corrupt-1',
+      'test-state.json.foreign-1',
+      `${hashedRealRoom}.corrupt-1`,
     ].sort();
     if (roomsLeft.join('|') !== expectedRooms.join('|')) {
       throw new Error(`npm run clean left the wrong room files: ${roomsLeft.join(', ')}`);
@@ -1345,11 +1393,10 @@ function testCleanDataScript() {
 
     const docsLeft = fs.readdirSync(docsDir).sort();
     const expectedDocs = [
-      'coprompt-room-real.bin',
-      'coprompt-room-test-unreadable.bin',
-      `x_${hash('coprompt-room-a b')}.bin`,
-      `x_${hash('coprompt-room-a b')}.bin.tmp`,
-      `x_${hash('coprompt-room-test-orphan-hashed')}.bin`,
+      ...manifest.realDocs,
+      'coprompt-room-test-broken.bin',
+      `x_${'a'.repeat(64)}.bin`,
+      `${manifest.realDocs[0]}.tmp`,
     ].sort();
     if (docsLeft.join('|') !== expectedDocs.join('|')) {
       throw new Error(`npm run clean left the wrong Yjs docs: ${docsLeft.join(', ')}`);
@@ -1360,7 +1407,7 @@ function testCleanDataScript() {
     if (!cleanOutput.includes('cannot be attributed to a test room')) {
       throw new Error('Cleanup did not report the Yjs docs it could not attribute');
     }
-    console.log('✅ Hashed test rooms and their Yjs docs are cleaned; real rooms are kept');
+    console.log('✅ Real-writer hashed test rooms and their Yjs docs are cleaned; real rooms stay');
     console.log('✅ Unreadable backups stay with their Yjs doc and are reported, not guessed at');
 
     execFileSync(process.execPath, [scriptPath, '--all', '--force'], {
