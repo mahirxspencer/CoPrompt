@@ -1500,6 +1500,24 @@ console.log(JSON.stringify(manifest));
     console.log('✅ Unreadable backups stay with their Yjs doc and are reported, not guessed at');
     console.log('✅ A kept long-ID room keeps its canonical Yjs document, hashed or legacy');
 
+    // A canonical legacy doc can belong to an unsafe room whose hashed room JSON is
+    // unreadable; with no owner provable, cleanup must keep it and say why.
+    const unknownRoomFile = `x_${'b'.repeat(64)}.json`;
+    const ambiguousDoc = 'coprompt-room-test-a_b.bin';
+    writeRoom(unknownRoomFile, '{not json');
+    writeDoc(ambiguousDoc);
+    const ambiguousOutput = execFileSync(process.execPath, [tsxCli, scriptPath], {
+      cwd: fixture,
+      encoding: 'utf-8',
+    });
+    if (!fs.existsSync(path.join(docsDir, ambiguousDoc))) {
+      throw new Error('Cleanup deleted a legacy doc an unreadable hashed room could own');
+    }
+    if (!ambiguousOutput.includes('whose room file could not be read')) {
+      throw new Error('Cleanup did not report a legacy doc with an unprovable owner');
+    }
+    console.log('✅ A legacy doc is kept while an unreadable hashed room could own it');
+
     execFileSync(process.execPath, [tsxCli, scriptPath, '--all', '--force'], {
       cwd: fixture,
       stdio: 'pipe',
@@ -1581,7 +1599,7 @@ function testYjsRecoveryScript() {
     const listed = run('--list');
     if (
       !listed.includes(legacyName) ||
-      !listed.includes('no saved room file') ||
+      !listed.includes('no matching room file') ||
       !listed.includes('hashed name (owner unknown)') ||
       !listed.includes('room "saved-room" (room file present)') ||
       !listed.includes(`room "${longSavedRoom}" (room file present)`)

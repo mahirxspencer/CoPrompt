@@ -92,6 +92,26 @@ for (const roomId of removedRoomIds) {
 const roomFileExists = (roomId: string) =>
   listFiles(ROOMS_DIR).some((file) => isRoomFileFor(file, roomId));
 
+/**
+ * Unreadable hashed room files whose owner no readable sibling names. A canonical
+ * legacy Yjs doc could be the sanitized document of such an unsafe room.
+ */
+const unknownHashedRooms = unreadableRooms.filter((file) => {
+  if (!file.startsWith(HASHED_PREFIX)) return false;
+  const base = `${file.split('.json')[0]}.json`;
+  const known = listFiles(ROOMS_DIR).some((other) => {
+    if (other === file) return false;
+    if (other !== base && !(other.startsWith(`${base}.`) && ROOM_FILE_PATTERN.test(other))) {
+      return false;
+    }
+    const id = storedRoomId(other);
+    return id !== null && !TEST_PREFIX.test(id);
+  });
+  return !known;
+});
+
+const keptLegacyDocs: string[] = [];
+
 for (const file of listFiles(YDOCS_DIR)) {
   if (!DOC_FILE_PATTERN.test(file) || removedDocs.has(file)) continue;
   if (removeAll) {
@@ -106,6 +126,13 @@ for (const file of listFiles(YDOCS_DIR)) {
   // Its room file was kept (for example because it is unreadable), so keep the
   // document that may be the only readable copy of that room's prompt.
   if (roomFileExists(roomName)) continue;
+  // A canonical test doc can be the legacy sanitized name of an unsafe room whose
+  // hashed room JSON cannot be read. Only an underscore can hide an unsafe original:
+  // a name without one is already canonical, and its possible files were checked above.
+  if (unknownHashedRooms.length > 0 && roomName.includes('_')) {
+    keptLegacyDocs.push(file);
+    continue;
+  }
   fs.unlinkSync(path.join(YDOCS_DIR, file));
   removedDocs.add(file);
 }
@@ -129,6 +156,12 @@ if (unreadableRooms.length > 0) {
 if (unattributedDocs > 0) {
   console.log(
     `Kept ${unattributedDocs} hashed yjs doc(s) that cannot be attributed to a test room; ` +
+      'run "npm run clean:all" to delete them.'
+  );
+}
+if (keptLegacyDocs.length > 0) {
+  console.log(
+    `Kept ${keptLegacyDocs.length} yjs doc(s) whose room file could not be read; ` +
       'run "npm run clean:all" to delete them.'
   );
 }
