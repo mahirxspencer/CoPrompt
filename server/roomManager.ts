@@ -13,6 +13,7 @@ import {
 } from '../src/types/room';
 import { persistence } from './persistence';
 import { yjsPersistence } from './yjsPersistence';
+import { promptDocName } from './storagePaths';
 
 const ROOM_SAVE_FAILURE_NOTICE =
   'Changes to this room cannot be saved. Its previous file is the only copy; stop the server and recover it in data/rooms.';
@@ -101,7 +102,7 @@ export class RoomManager {
     // A room that started fresh after an unreadable save, or whose saves are paused,
     // must not look normal to the people joining it. The banner holds one notice, so
     // combine them rather than letting the last warning hide the others.
-    const promptName = `coprompt-room-${roomId}`;
+    const promptName = promptDocName(roomId);
     const joinNotices = Array.from(
       new Set(
         [

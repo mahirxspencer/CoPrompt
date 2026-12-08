@@ -30,6 +30,14 @@ import { streamSingleModelResponse } from './server/llmStreamer';
 import { estimateCostUsd, summarizeUsage } from './src/lib/pricing';
 import { yjsPersistence } from './server/yjsPersistence';
 import { persistence } from './server/persistence';
+import {
+  docFileName,
+  legacyDocFileName,
+  legacyRoomFileName,
+  promptDocName,
+  roomFileName,
+  roomIdFromDocFile,
+} from './server/storagePaths';
 import { DEFAULT_CONFIG, getModelSelectOptions, PRESET_MODELS } from './src/lib/constants';
 import { seedSystemPrompt } from './src/lib/seedSystemPrompt';
 import { exportRoomToMarkdown } from './src/lib/exportUtils';
@@ -1272,6 +1280,38 @@ function testSocketClientStreamErrors() {
 // 19. Test the data cleanup script: hashed test rooms must not survive `npm run clean`
 function testCleanDataScript() {
   console.log('\n--- 19. Testing the data cleanup script ---');
+
+  // Filenames are a compatibility contract with rooms already on disk: pin exact names
+  // instead of only checking that the writer and the cleanup script agree with each other.
+  const pinnedNames: Array<[string, string, string]> = [
+    [
+      'hashed room',
+      roomFileName('a/b'),
+      'x_c14cddc033f64b9dea80ea675cf280a015e672516090a5626781153dc68fea11.json',
+    ],
+    [
+      'hashed doc',
+      docFileName('coprompt-room-a/b'),
+      'x_1f8703fdf0551665edfe0e63f29986615e1c0dcb9162467151a7a4c47d2b6e34.bin',
+    ],
+    ['canonical room', roomFileName('test-clean-canonical'), 'test-clean-canonical.json'],
+    ['64-char room', roomFileName('a'.repeat(64)), `${'a'.repeat(64)}.json`],
+    ['legacy room', legacyRoomFileName('a/b c'), 'a_b_c.json'],
+    ['128-char doc', docFileName('a'.repeat(128)), `${'a'.repeat(128)}.bin`],
+    ['legacy doc', legacyDocFileName('coprompt-room-a/b'), 'coprompt-room-a_b.bin'],
+    ['doc file room', roomIdFromDocFile('coprompt-room-a b.bin.corrupt-1') ?? '', 'a b'],
+  ];
+  for (const [label, actual, expected] of pinnedNames) {
+    if (actual !== expected) throw new Error(`${label} changed its on-disk name: ${actual}`);
+  }
+  if (!roomFileName('a'.repeat(65)).startsWith('x_')) {
+    throw new Error('A 65-character room id no longer hashes');
+  }
+  if (!docFileName('a'.repeat(129)).startsWith('x_')) {
+    throw new Error('A 129-character document name no longer hashes');
+  }
+  console.log('✅ Storage filenames keep their documented hashed/canonical contract');
+
   const fixture = fs.mkdtempSync(path.join(os.tmpdir(), 'coprompt-clean-'));
   const roomsDir = path.join(fixture, 'data', 'rooms');
   const docsDir = path.join(fixture, 'data', 'ydocs');
@@ -1279,7 +1319,7 @@ function testCleanDataScript() {
   fs.mkdirSync(roomsDir, { recursive: true });
   fs.mkdirSync(docsDir, { recursive: true });
 
-  const scriptPath = path.resolve(projectRoot, 'scripts', 'clean-data.mjs');
+  const scriptPath = path.resolve(projectRoot, 'scripts', 'clean-data.ts');
   const writeRoom = (file: string, contents: string | { id: string }) =>
     fs.writeFileSync(
       path.join(roomsDir, file),
@@ -1362,11 +1402,16 @@ console.log(JSON.stringify(manifest));
     writeDoc(`x_${'a'.repeat(64)}.bin`);
     writeDoc(`${manifest.testDocs[0]}.tmp`);
     writeDoc(`${manifest.testDocs[0]}.corrupt-9`);
+    writeDoc(`${manifest.testDocs[0]}.replaced-1`);
     writeDoc(`${manifest.realDocs[0]}.tmp`);
+    writeDoc(`${manifest.realDocs[0]}.replaced-1`);
 
     let refused = false;
     try {
-      execFileSync(process.execPath, [scriptPath, '--all'], { cwd: fixture, stdio: 'pipe' });
+      execFileSync(process.execPath, [tsxCli, scriptPath, '--all'], {
+        cwd: fixture,
+        stdio: 'pipe',
+      });
     } catch {
       refused = true;
     }
@@ -1374,7 +1419,7 @@ console.log(JSON.stringify(manifest));
       throw new Error('The cleanup script deleted every room without --force');
     }
 
-    const cleanOutput = execFileSync(process.execPath, [scriptPath], {
+    const cleanOutput = execFileSync(process.execPath, [tsxCli, scriptPath], {
       cwd: fixture,
       encoding: 'utf-8',
     });
@@ -1397,6 +1442,7 @@ console.log(JSON.stringify(manifest));
       'coprompt-room-test-broken.bin',
       `x_${'a'.repeat(64)}.bin`,
       `${manifest.realDocs[0]}.tmp`,
+      `${manifest.realDocs[0]}.replaced-1`,
     ].sort();
     if (docsLeft.join('|') !== expectedDocs.join('|')) {
       throw new Error(`npm run clean left the wrong Yjs docs: ${docsLeft.join(', ')}`);
@@ -1410,7 +1456,7 @@ console.log(JSON.stringify(manifest));
     console.log('✅ Real-writer hashed test rooms and their Yjs docs are cleaned; real rooms stay');
     console.log('✅ Unreadable backups stay with their Yjs doc and are reported, not guessed at');
 
-    execFileSync(process.execPath, [scriptPath, '--all', '--force'], {
+    execFileSync(process.execPath, [tsxCli, scriptPath, '--all', '--force'], {
       cwd: fixture,
       stdio: 'pipe',
     });
@@ -1418,6 +1464,153 @@ console.log(JSON.stringify(manifest));
       throw new Error('npm run clean:all did not remove every artifact');
     }
     console.log('✅ npm run clean:all still removes every room and Yjs doc');
+  } finally {
+    fs.rmSync(fixture, { recursive: true, force: true });
+  }
+}
+
+// 20. Test the legacy Yjs recovery tool: list, inspect, refuse, restore with backup
+function testYjsRecoveryScript() {
+  console.log('\n--- 20. Testing the legacy Yjs recovery tool ---');
+  const fixture = fs.mkdtempSync(path.join(os.tmpdir(), 'coprompt-recover-'));
+  const roomsDir = path.join(fixture, 'data', 'rooms');
+  const docsDir = path.join(fixture, 'data', 'ydocs');
+  const projectRoot = process.cwd();
+  fs.mkdirSync(roomsDir, { recursive: true });
+  fs.mkdirSync(docsDir, { recursive: true });
+
+  const tsxCli = path.join(projectRoot, 'node_modules', 'tsx', 'dist', 'cli.mjs');
+  const scriptPath = path.resolve(projectRoot, 'scripts', 'recover-yjs.ts');
+  const run = (...args: string[]) =>
+    execFileSync(process.execPath, [tsxCli, scriptPath, ...args], {
+      cwd: fixture,
+      encoding: 'utf-8',
+    });
+  const runError = (...args: string[]): string => {
+    try {
+      run(...args);
+    } catch (err) {
+      const stderr = (err as { stderr?: Buffer | string }).stderr;
+      return String(stderr ?? (err instanceof Error ? err.message : err));
+    }
+    return '';
+  };
+
+  // A room ID the server hashes, with a legacy sanitized document name beside it.
+  const roomId = 'legacy room/a b';
+  const legacyName = `coprompt-room-${roomId.replace(/[^a-zA-Z0-9_-]/g, '_')}.bin`;
+  const targetName = docFileName(promptDocName(roomId));
+  const legacyDoc = new Y.Doc();
+  legacyDoc.getText('systemPrompt').insert(0, 'Recovered system instructions.');
+  legacyDoc.getText('composer').insert(0, 'Recovered draft.');
+  fs.writeFileSync(
+    path.join(docsDir, legacyName),
+    Buffer.from(Y.encodeStateAsUpdate(legacyDoc))
+  );
+  legacyDoc.destroy();
+  // A hashed document has no owner in its name; the tool must say so.
+  fs.writeFileSync(
+    path.join(docsDir, `x_${'a'.repeat(64)}.bin`),
+    Buffer.from(Y.encodeStateAsUpdate(new Y.Doc()))
+  );
+  // A document whose room has a saved file should say so instead of looking orphaned.
+  fs.writeFileSync(
+    path.join(roomsDir, 'saved-room.json'),
+    JSON.stringify({ id: 'saved-room' })
+  );
+  fs.writeFileSync(
+    path.join(docsDir, 'coprompt-room-saved-room.bin'),
+    Buffer.from(Y.encodeStateAsUpdate(new Y.Doc()))
+  );
+
+  try {
+    const listed = run('--list');
+    if (
+      !listed.includes(legacyName) ||
+      !listed.includes('no saved room file') ||
+      !listed.includes('hashed name (owner unknown)') ||
+      !listed.includes('room "saved-room" (room file present)')
+    ) {
+      throw new Error('Recovery list did not identify the documents');
+    }
+    const inspected = run('--inspect', legacyName);
+    if (!inspected.includes('Recovered system instructions.')) {
+      throw new Error('Recovery inspect did not decode the document text');
+    }
+    if (fs.existsSync(path.join(docsDir, targetName))) {
+      throw new Error('Inspect created the room document');
+    }
+    console.log('✅ Recovery lists and previews a legacy document without changing it');
+
+    // An existing document is protected unless the operator asks to replace it.
+    fs.writeFileSync(
+      path.join(docsDir, targetName),
+      Buffer.from(Y.encodeStateAsUpdate(new Y.Doc()))
+    );
+    const refused = runError('--room', roomId, '--doc', legacyName);
+    if (!refused.includes('already has a document')) {
+      throw new Error(`Recovery did not refuse an existing document: ${refused.trim()}`);
+    }
+    const stillEmpty = new Y.Doc();
+    Y.applyUpdate(
+      stillEmpty,
+      new Uint8Array(fs.readFileSync(path.join(docsDir, targetName)))
+    );
+    if (stillEmpty.getText('systemPrompt').toString() !== '') {
+      throw new Error('A refused restore changed the existing document');
+    }
+    stillEmpty.destroy();
+
+    const restored = run('--room', roomId, '--doc', legacyName, '--replace');
+    if (!restored.includes(targetName)) {
+      throw new Error('Recovery did not report the restored document');
+    }
+    const restoredDoc = new Y.Doc();
+    Y.applyUpdate(
+      restoredDoc,
+      new Uint8Array(fs.readFileSync(path.join(docsDir, targetName)))
+    );
+    if (
+      restoredDoc.getText('systemPrompt').toString() !== 'Recovered system instructions.' ||
+      restoredDoc.getText('composer').toString() !== 'Recovered draft.'
+    ) {
+      throw new Error('The restored document did not contain the legacy text');
+    }
+    restoredDoc.destroy();
+    const backups = fs
+      .readdirSync(docsDir)
+      .filter((file) => file.startsWith(`${targetName}.replaced-`));
+    if (backups.length !== 1) {
+      throw new Error(`Recovery did not keep exactly one backup: ${backups.length}`);
+    }
+    const backupDoc = new Y.Doc();
+    Y.applyUpdate(
+      backupDoc,
+      new Uint8Array(fs.readFileSync(path.join(docsDir, backups[0])))
+    );
+    if (backupDoc.getText('systemPrompt').toString() !== '') {
+      throw new Error('The recovery backup did not preserve the replaced document');
+    }
+    backupDoc.destroy();
+    if (!fs.existsSync(path.join(docsDir, legacyName))) {
+      throw new Error('Recovery deleted the source document');
+    }
+    console.log('✅ Recovery refuses to overwrite, then restores with a backup');
+
+    // An unreadable file must be refused before anything is written.
+    fs.writeFileSync(path.join(docsDir, 'broken.bin'), Buffer.from([0xff, 0xff, 0xff, 0xff]));
+    const corrupt = runError('--room', 'clean-room', '--doc', 'broken.bin', '--replace');
+    if (!corrupt.includes('not a readable Yjs document')) {
+      throw new Error(`Recovery accepted an unreadable document: ${corrupt.trim()}`);
+    }
+    if (fs.existsSync(path.join(docsDir, docFileName(promptDocName('clean-room'))))) {
+      throw new Error('A refused recovery created a target document');
+    }
+    const traversal = runError('--inspect', '../rooms/secret.json');
+    if (!traversal.includes('not a path')) {
+      throw new Error(`Recovery accepted a path outside data/ydocs: ${traversal.trim()}`);
+    }
+    console.log('✅ Recovery refuses unreadable files and paths outside data/ydocs');
   } finally {
     fs.rmSync(fixture, { recursive: true, force: true });
   }
@@ -1478,6 +1671,7 @@ async function main() {
     await testReloadedSocketTakesOver(roomWsUrl);
     await testReconnectKeepsViewedBranch(roomWsUrl);
     testCleanDataScript();
+    testYjsRecoveryScript();
   } catch (err) {
     testError = err;
   } finally {

@@ -1,10 +1,10 @@
-import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { RoomConfig, MessageNode, MarginComment, RoomData } from '../src/types/room';
 import { DEFAULT_CONFIG, resolveModelId } from '../src/lib/constants';
+import { dataPath, legacyRoomFileName, roomFileName } from './storagePaths';
 
-const DATA_DIR = path.resolve(process.cwd(), 'data', 'rooms');
+const DATA_DIR = dataPath('rooms');
 
 // Ensure storage directory exists
 if (!fs.existsSync(DATA_DIR)) {
@@ -22,20 +22,12 @@ export class Persistence {
   }
 
   private getFilePath(roomId: string): string {
-    // Canonical room IDs keep their readable filename. Everything else is hashed:
-    // replacing unsafe characters used to map distinct rooms onto one file (a/b and
-    // a b both became a_b), so one room could overwrite another.
-    if (/^[a-z0-9_-]{1,64}$/.test(roomId)) {
-      return path.join(DATA_DIR, `${roomId}.json`);
-    }
-    const digest = crypto.createHash('sha256').update(roomId).digest('hex');
-    return path.join(DATA_DIR, `x_${digest}.json`);
+    return path.join(DATA_DIR, roomFileName(roomId));
   }
 
   /** Read-only path used by rooms saved before the hashed scheme. */
   private getLegacyFilePath(roomId: string): string {
-    const safeId = roomId.replace(/[^a-zA-Z0-9_-]/g, '_');
-    return path.join(DATA_DIR, `${safeId}.json`);
+    return path.join(DATA_DIR, legacyRoomFileName(roomId));
   }
 
   public loadRoom(roomId: string): RoomData {

@@ -5,15 +5,16 @@ import { handleYjsConnection } from './yjsHandler';
 import { streamSingleModelResponse } from './llmStreamer';
 import { WsClientMessage, Participant } from '../src/types/room';
 import { yjsPersistence } from './yjsPersistence';
+import { promptRoomId } from './storagePaths';
 
 const PORT = parseInt(process.env.PORT || '3001', 10);
 
 // Yjs binds on its own socket, often after the room socket joins. When it discovers
 // corruption, push the warning to the room instead of waiting for another join.
 const notifyPromptRoom = (docName: string, notice: string) => {
-  const prefix = 'coprompt-room-';
-  if (!docName.startsWith(prefix)) return;
-  roomManager.notifyRoom(docName.slice(prefix.length), notice);
+  const roomId = promptRoomId(docName);
+  if (!roomId) return;
+  roomManager.notifyRoom(roomId, notice);
 };
 yjsPersistence.setRecoveryNotifier(notifyPromptRoom);
 yjsPersistence.setSaveFailureNotifier(notifyPromptRoom);
