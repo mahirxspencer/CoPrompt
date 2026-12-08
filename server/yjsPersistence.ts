@@ -143,6 +143,9 @@ class YjsPersistence {
 
     ydoc.on('update', () => this.scheduleWrite(docName));
     ydoc.on('destroy', () => {
+      // A doc can be destroyed after a newer one was bound under the same name (for
+      // example across a reconnect); it must not unregister its replacement.
+      if (this.docs.get(docName) !== ydoc) return;
       const entry = this.entries.get(docName);
       if (entry?.timer) clearTimeout(entry.timer);
       this.entries.delete(docName);

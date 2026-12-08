@@ -4,6 +4,9 @@
  *
  *   npm run clean        # only test/tmp rooms (test-*, tmp-*)
  *   npm run clean:all    # every room and yjs doc (requires --force)
+ *
+ * A room is only deleted when the id stored inside its JSON proves it is a test room.
+ * Damaged backups whose owner cannot be read are kept and reported for `clean:all`.
  */
 import crypto from 'crypto';
 import fs from 'fs';
@@ -18,7 +21,6 @@ const YDOCS_DIR = path.join(process.cwd(), 'data', 'ydocs');
 const TEST_PREFIX = /^(test-|tmp-)/;
 const CANONICAL_DOC_NAME = /^[a-z0-9_-]{1,128}$/;
 const ROOM_ARTIFACT = /\.json(?:\.tmp|\.corrupt-\d+|\.foreign-\d+)?$/;
-const HASHED_ROOM = /^x_[0-9a-f]{64}\.json/;
 
 if (removeAll && !force) {
   console.error('Refusing to delete every room without --force.');
@@ -34,11 +36,7 @@ function listFiles(dir) {
   }
 }
 
-/**
- * The room id a saved file says it belongs to, or null when the file cannot be read.
- * A hashed filename (`x_<sha256>.json`) does not name its room, so the stored id is
- * the only way to tell a test room from a real one.
- */
+/** The room id a saved file says it belongs to, or null when the file cannot be read. */
 function storedRoomId(file) {
   try {
     const data = JSON.parse(fs.readFileSync(path.join(ROOMS_DIR, file), 'utf-8'));
@@ -50,27 +48,20 @@ function storedRoomId(file) {
 
 const removedRooms = [];
 const removedRoomIds = new Set();
-const unreadableHashedRooms = [];
+const unreadableRooms = [];
 
 for (const file of listFiles(ROOMS_DIR)) {
   if (!ROOM_ARTIFACT.test(file)) continue;
   const id = storedRoomId(file);
-  const hashed = HASHED_ROOM.test(file);
-  // Prefer the id inside the file: a preserved copy can sit under any name, and a
-  // filename-only match would delete another room's only copy.
-  const isTest = removeAll
-    ? true
-    : id !== null
-      ? TEST_PREFIX.test(id)
-      : !hashed && TEST_PREFIX.test(file);
-  if (!isTest) {
-    if (hashed && id === null) unreadableHashedRooms.push(file);
+  // Never decide from the filename alone: a preserved copy of another room's file can
+  // sit under a test-looking name, and an unreadable file proves nothing at all.
+  if (!removeAll && (id === null || !TEST_PREFIX.test(id))) {
+    if (id === null) unreadableRooms.push(file);
     continue;
   }
   fs.unlinkSync(path.join(ROOMS_DIR, file));
   removedRooms.push(file);
-  // A corrupt canonical file still has a usable name; a hashed one needs its stored id.
-  removedRoomIds.add(id ?? file.replace(ROOM_ARTIFACT, ''));
+  if (id !== null) removedRoomIds.add(id);
 }
 
 const removedDocs = new Set();
@@ -97,6 +88,12 @@ for (const roomId of removedRoomIds) {
 const isYjsArtifact = (file) =>
   file.endsWith('.bin') || file.endsWith('.bin.tmp') || file.includes('.bin.corrupt-');
 
+/** True when the room still has a room file, even one whose id could not be read. */
+const roomFileExists = (roomId) =>
+  listFiles(ROOMS_DIR).some(
+    (file) => file === `${roomId}.json` || file.startsWith(`${roomId}.json.`)
+  );
+
 for (const file of listFiles(YDOCS_DIR)) {
   if (!isYjsArtifact(file) || removedDocs.has(file)) continue;
   if (removeAll) {
@@ -105,25 +102,37 @@ for (const file of listFiles(YDOCS_DIR)) {
     continue;
   }
   // A hashed doc name says nothing about which room it belongs to; only docs whose
-  // room JSON was removed above (or whose canonical name is a test room) are safe.
+  // room JSON was removed above are safe to attribute.
   if (file.startsWith('x_')) continue;
   const roomName = file
     .replace(/^coprompt-room-/, '')
     .replace(/\.bin(?:\.tmp|\.corrupt-\d+)?$/, '');
   if (!TEST_PREFIX.test(roomName)) continue;
+  // Its room file was kept (for example because it is unreadable), so keep the
+  // document that may be the only readable copy of that room's prompt.
+  if (roomFileExists(roomName)) continue;
   fs.unlinkSync(path.join(YDOCS_DIR, file));
   removedDocs.add(file);
 }
 
-const remaining = listFiles(ROOMS_DIR).filter((f) => f.endsWith('.json')).length;
+const remaining = listFiles(ROOMS_DIR).filter((file) => ROOM_ARTIFACT.test(file)).length;
+const unattributedDocs = listFiles(YDOCS_DIR).filter(
+  (file) => file.startsWith('x_') && isYjsArtifact(file) && !removedDocs.has(file)
+).length;
 
 console.log(
   `Removed ${removedRooms.length} room file(s) and ${removedDocs.size} yjs doc(s). ` +
     `${remaining} room file(s) remain in data/rooms.`
 );
-if (unreadableHashedRooms.length > 0) {
+if (unreadableRooms.length > 0) {
   console.log(
-    `Kept ${unreadableHashedRooms.length} hashed room file(s) whose stored id could not be read; ` +
+    `Kept ${unreadableRooms.length} room file(s) whose stored id could not be read; ` +
+      'run "npm run clean:all" to delete them.'
+  );
+}
+if (unattributedDocs > 0) {
+  console.log(
+    `Kept ${unattributedDocs} hashed yjs doc(s) that cannot be attributed to a test room; ` +
       'run "npm run clean:all" to delete them.'
   );
 }
