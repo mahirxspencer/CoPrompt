@@ -1294,6 +1294,11 @@ function testCleanDataScript() {
       docFileName('coprompt-room-a/b'),
       'x_1f8703fdf0551665edfe0e63f29986615e1c0dcb9162467151a7a4c47d2b6e34.bin',
     ],
+    [
+      'uppercase room',
+      roomFileName('RoomA'),
+      'x_165a1f2520bb310f9c9a7ac02b616003a1ca01c38e19d56c34c0177f0da13fca.json',
+    ],
     ['canonical room', roomFileName('test-clean-canonical'), 'test-clean-canonical.json'],
     ['64-char room', roomFileName('a'.repeat(64)), `${'a'.repeat(64)}.json`],
     ['legacy room', legacyRoomFileName('a/b c'), 'a_b_c.json'],
@@ -1320,6 +1325,8 @@ function testCleanDataScript() {
   fs.mkdirSync(docsDir, { recursive: true });
 
   const scriptPath = path.resolve(projectRoot, 'scripts', 'clean-data.ts');
+  // Canonical as a Yjs document name (<=128) but too long for a readable room JSON (>64).
+  const longTestRoom = 'test-' + 'a'.repeat(70);
   const writeRoom = (file: string, contents: string | { id: string }) =>
     fs.writeFileSync(
       path.join(roomsDir, file),
@@ -1331,8 +1338,10 @@ function testCleanDataScript() {
   interface FixtureManifest {
     testRooms: string[];
     realRooms: string[];
+    longRooms: string[];
     testDocs: string[];
     realDocs: string[];
+    longDocs: string[];
   }
 
   try {
@@ -1350,7 +1359,7 @@ const Y = require(${JSON.stringify(asModulePath(path.join(projectRoot, 'node_mod
 const roomsDir = path.join(process.cwd(), 'data', 'rooms');
 const docsDir = path.join(process.cwd(), 'data', 'ydocs');
 const list = (dir) => (fs.existsSync(dir) ? fs.readdirSync(dir) : []);
-const manifest = { testRooms: [], realRooms: [], testDocs: [], realDocs: [] };
+const manifest = { testRooms: [], realRooms: [], longRooms: [], testDocs: [], realDocs: [], longDocs: [] };
 const saveRoom = (id, kind) => {
   const before = new Set(list(roomsDir));
   persistence.saveRoom(id, {}, [], [], '');
@@ -1368,10 +1377,12 @@ saveRoom('test-clean-canonical', 'test');
 saveRoom('test-clean-hashed/a b', 'test');
 saveRoom('clean-fixture real', 'real');
 saveRoom('clean-fixture/a b', 'real');
+saveRoom(${JSON.stringify(longTestRoom)}, 'long');
 saveDoc('test-clean-canonical', 'test');
 saveDoc('test-clean-hashed/a b', 'test');
 saveDoc('clean-fixture real', 'real');
 saveDoc('clean-fixture/a b', 'real');
+saveDoc(${JSON.stringify(longTestRoom)}, 'long');
 console.log(JSON.stringify(manifest));
 `;
     const manifest = JSON.parse(
@@ -1383,8 +1394,10 @@ console.log(JSON.stringify(manifest));
     if (
       manifest.testRooms.length !== 2 ||
       manifest.realRooms.length !== 2 ||
+      manifest.longRooms.length !== 1 ||
       manifest.testDocs.length !== 2 ||
-      manifest.realDocs.length !== 2
+      manifest.realDocs.length !== 2 ||
+      manifest.longDocs.length !== 1
     ) {
       throw new Error(`Fixture writer produced an unexpected manifest: ${JSON.stringify(manifest)}`);
     }
@@ -1393,6 +1406,14 @@ console.log(JSON.stringify(manifest));
     // plus temp/corrupt variants beside a doc.
     const hashedRealRoom = manifest.realRooms.find((file) => file.startsWith('x_'));
     if (!hashedRealRoom) throw new Error('Fixture writer did not create a hashed real room');
+    // The long room's JSON is hashed even though its Yjs name stays readable. It must
+    // keep that document when its stored id cannot be read.
+    const longRoomFile = manifest.longRooms[0];
+    const longDocFile = manifest.longDocs[0];
+    if (!longRoomFile.startsWith('x_') || longDocFile.startsWith('x_')) {
+      throw new Error(`Long-room fixture used unexpected names: ${longRoomFile}, ${longDocFile}`);
+    }
+    writeRoom(longRoomFile, '{not json');
     writeRoom('test-broken.json', '{not json');
     writeRoom('test-broken.json.corrupt-1', '{not json');
     writeRoom('test-state.json.foreign-1', { id: 'clean-fixture real' });
@@ -1427,6 +1448,7 @@ console.log(JSON.stringify(manifest));
     const roomsLeft = fs.readdirSync(roomsDir).sort();
     const expectedRooms = [
       ...manifest.realRooms,
+      ...manifest.longRooms,
       'test-broken.json',
       'test-broken.json.corrupt-1',
       'test-state.json.foreign-1',
@@ -1439,6 +1461,7 @@ console.log(JSON.stringify(manifest));
     const docsLeft = fs.readdirSync(docsDir).sort();
     const expectedDocs = [
       ...manifest.realDocs,
+      ...manifest.longDocs,
       'coprompt-room-test-broken.bin',
       `x_${'a'.repeat(64)}.bin`,
       `${manifest.realDocs[0]}.tmp`,
@@ -1455,6 +1478,7 @@ console.log(JSON.stringify(manifest));
     }
     console.log('✅ Real-writer hashed test rooms and their Yjs docs are cleaned; real rooms stay');
     console.log('✅ Unreadable backups stay with their Yjs doc and are reported, not guessed at');
+    console.log('✅ A kept long-ID room still keeps its canonical Yjs document');
 
     execFileSync(process.execPath, [tsxCli, scriptPath, '--all', '--force'], {
       cwd: fixture,
@@ -1596,6 +1620,32 @@ function testYjsRecoveryScript() {
       throw new Error('Recovery deleted the source document');
     }
     console.log('✅ Recovery refuses to overwrite, then restores with a backup');
+
+    // A room with no current document is restored directly, source kept and no backup.
+    const directDoc = new Y.Doc();
+    directDoc.getText('systemPrompt').insert(0, 'Direct restore.');
+    fs.writeFileSync(
+      path.join(docsDir, 'coprompt-room-direct_source.bin'),
+      Buffer.from(Y.encodeStateAsUpdate(directDoc))
+    );
+    directDoc.destroy();
+    const directTargetName = docFileName(promptDocName('direct room'));
+    const directOutput = run('--room', 'direct room', '--doc', 'coprompt-room-direct_source.bin');
+    if (
+      !directOutput.includes(directTargetName) ||
+      !directOutput.includes('Stop the server before restoring') ||
+      !fs.existsSync(path.join(docsDir, directTargetName))
+    ) {
+      throw new Error('Recovery did not restore a room with no current document');
+    }
+    if (
+      fs
+        .readdirSync(docsDir)
+        .some((file) => file.startsWith(`${directTargetName}.replaced-`))
+    ) {
+      throw new Error('A first restore created a backup');
+    }
+    console.log('✅ Recovery restores a room with no current document and warns about a live server');
 
     // An unreadable file must be refused before anything is written.
     fs.writeFileSync(path.join(docsDir, 'broken.bin'), Buffer.from([0xff, 0xff, 0xff, 0xff]));
@@ -2271,6 +2321,44 @@ async function testYjsPersistenceRoundTrip() {
   } catch {
     // best-effort cleanup
   }
+
+  // After the first join saves an empty current document, the legacy file still has not
+  // been restored; a later join must keep reporting it instead of starting silently blank.
+  const legacyEmptyDoc = `coprompt-room-legacy-empty-${Date.now()}_x`;
+  const legacyEmptyUnsafe = legacyEmptyDoc.replace('_x', ' x');
+  const emptyCurrentPath = path.join(
+    DATA_YDOCS_DIR,
+    docFileName(promptDocName(legacyEmptyUnsafe))
+  );
+  const legacyEmptyPath = path.join(
+    DATA_YDOCS_DIR,
+    legacyDocFileName(promptDocName(legacyEmptyUnsafe))
+  );
+  const legacyContent = new Y.Doc();
+  legacyContent.getText('systemPrompt').insert(0, 'legacy content');
+  fs.writeFileSync(legacyEmptyPath, Buffer.from(Y.encodeStateAsUpdate(legacyContent)));
+  legacyContent.destroy();
+  fs.writeFileSync(emptyCurrentPath, Buffer.from(Y.encodeStateAsUpdate(new Y.Doc())));
+  const emptyCurrentDoc = new Y.Doc();
+  yjsPersistence.bindState(promptDocName(legacyEmptyUnsafe), emptyCurrentDoc);
+  if (emptyCurrentDoc.getText('systemPrompt').toString() !== '') {
+    throw new Error('An empty current doc read the legacy document');
+  }
+  if (!yjsPersistence.getRecoveryNotice(promptDocName(legacyEmptyUnsafe))?.includes('legacy name')) {
+    throw new Error('A legacy document was not reported after an empty current doc existed');
+  }
+  emptyCurrentDoc.destroy();
+  try {
+    fs.unlinkSync(emptyCurrentPath);
+  } catch {
+    // best-effort cleanup
+  }
+  try {
+    fs.unlinkSync(legacyEmptyPath);
+  } catch {
+    // best-effort cleanup
+  }
+  console.log('✅ A legacy doc is still reported after an empty current document exists');
 
   slashDoc.destroy();
   spaceDoc.destroy();

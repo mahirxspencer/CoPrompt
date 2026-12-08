@@ -14,6 +14,7 @@ import * as Y from 'yjs';
 import {
   HASHED_PREFIX,
   dataPath,
+  docFileBase,
   docFileName,
   promptDocName,
   roomFileName,
@@ -57,7 +58,7 @@ function preview(text: string): string {
 function describeFile(fileName: string): string {
   const roomId = roomIdFromDocFile(fileName);
   if (roomId === null) {
-    return fileOrArtifact(fileName).startsWith(HASHED_PREFIX)
+    return (docFileBase(fileName) ?? fileName).startsWith(HASHED_PREFIX)
       ? 'hashed name (owner unknown)'
       : 'not a room prompt document';
   }
@@ -65,16 +66,12 @@ function describeFile(fileName: string): string {
   return `room "${roomId}" (${hasRoomFile ? 'room file present' : 'no saved room file'})`;
 }
 
-/** The document's base filename without its temp/preserved suffix. */
-function fileOrArtifact(fileName: string): string {
-  const match = /^(.*?\.bin)(?:\.tmp|\.corrupt-\d+|\.replaced-\d+)?$/.exec(fileName);
-  return match ? match[1] : fileName;
-}
-
 function artifactLabel(fileName: string): string | null {
-  if (/\.corrupt-\d+$/.test(fileName)) return 'preserved backup';
-  if (/\.replaced-\d+$/.test(fileName)) return 'replaced by recovery';
-  if (/\.tmp$/.test(fileName)) return 'temp write';
+  const base = docFileBase(fileName);
+  const suffix = base ? fileName.slice(base.length) : '';
+  if (suffix.startsWith('.corrupt-')) return 'preserved backup';
+  if (suffix.startsWith('.replaced-')) return 'replaced by recovery';
+  if (suffix === '.tmp') return 'temp write';
   return null;
 }
 
@@ -168,6 +165,10 @@ function restoreDoc(roomId: string, name: string, replace: boolean): void {
         'Re-run with --replace to keep it as a backup and restore this one.'
     );
   }
+
+  console.log(
+    '⚠️  Stop the server before restoring: a live room can save its in-memory copy over this file.'
+  );
 
   // Write the replacement completely before moving the current document aside, so a
   // failed copy leaves the room's file untouched.
