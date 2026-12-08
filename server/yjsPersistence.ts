@@ -1,9 +1,9 @@
-import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import * as Y from 'yjs';
+import { dataPath, docFileName, legacyDocFileName } from './storagePaths';
 
-const DOCS_DIR = path.resolve(process.cwd(), 'data', 'ydocs');
+const DOCS_DIR = dataPath('ydocs');
 const WRITE_DEBOUNCE_MS = 300;
 
 type PersistEntry = {
@@ -77,23 +77,13 @@ class YjsPersistence {
   }
 
   private getFilePath(docName: string): string {
-    // Same rule as room JSON: readable canonical names, hashed everything else, so
-    // two distinct room IDs cannot share one document. Legacy sanitized Yjs names
-    // cannot prove their room ID, so they are not read.
-    if (/^[a-z0-9_-]{1,128}$/.test(docName)) {
-      return path.join(DOCS_DIR, `${docName}.bin`);
-    }
-    const digest = crypto.createHash('sha256').update(docName).digest('hex');
-    return path.join(DOCS_DIR, `x_${digest}.bin`);
+    return path.join(DOCS_DIR, docFileName(docName));
   }
 
   public bindState(docName: string, ydoc: Y.Doc): void {
     this.docs.set(docName, ydoc);
     const sourcePath = this.getFilePath(docName);
-    const legacyPath = path.join(
-      DOCS_DIR,
-      `${docName.replace(/[^a-zA-Z0-9_-]/g, '_')}.bin`
-    );
+    const legacyPath = path.join(DOCS_DIR, legacyDocFileName(docName));
 
     // An older sanitized name cannot prove which colliding room it belongs to, so it
     // is never read. Say so instead of silently presenting an empty document.
@@ -105,7 +95,7 @@ class YjsPersistence {
     ) {
       this.recordRecovery(
         docName,
-        'An older shared prompt document has an ambiguous legacy name, so it was not loaded. If it belongs to this room, recover it manually from data/ydocs.'
+        'An older shared prompt document has an ambiguous legacy name, so it was not loaded. If it belongs to this room, run "npm run recover:yjs -- --list" to inspect and restore it.'
       );
     }
 

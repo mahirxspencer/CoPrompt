@@ -8,8 +8,9 @@
     "dev:next": "next dev",
     "build": "next build",
     "test": "tsx test-all.ts",
-    "clean": "node scripts/clean-data.mjs",
-    "clean:all": "node scripts/clean-data.mjs --all --force",
+    "clean": "tsx scripts/clean-data.ts",
+    "clean:all": "tsx scripts/clean-data.ts --all --force",
+    "recover:yjs": "tsx scripts/recover-yjs.ts",
     "start": "next start",
     "server": "tsx server/index.ts"
   },

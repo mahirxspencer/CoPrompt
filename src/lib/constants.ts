@@ -1,3 +1,6 @@
+/** y-websocket document name for a room's shared prompt. */
+export const PROMPT_DOC_PREFIX = 'coprompt-room-';
+
 export const PRESET_MODELS = [
   {
     id: 'google/gemini-3.1-pro-preview',

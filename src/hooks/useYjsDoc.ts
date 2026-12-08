@@ -4,6 +4,7 @@ import { useEffect, useState, useRef } from 'react';
 import * as Y from 'yjs';
 import { WebsocketProvider } from 'y-websocket';
 import { Participant } from '@/types/room';
+import { PROMPT_DOC_PREFIX } from '@/lib/constants';
 
 interface UseYjsDocReturn {
   doc: Y.Doc | null;
@@ -28,7 +29,7 @@ export function useYjsDoc(roomId: string, participant: Participant | null): UseY
 
     const wsProvider = new WebsocketProvider(
       wsUrl,
-      `coprompt-room-${roomId}`,
+      `${PROMPT_DOC_PREFIX}${roomId}`,
       ydoc,
       { connect: true }
     );
