@@ -84,14 +84,24 @@ class YjsPersistence {
     this.docs.set(docName, ydoc);
     const sourcePath = this.getFilePath(docName);
     const legacyPath = path.join(DOCS_DIR, legacyDocFileName(docName));
-
     // An older sanitized name cannot prove which colliding room it belongs to, so it
-    // is never read. Say so instead of silently presenting an empty document.
+    // is never read. Say so instead of silently presenting an empty document. A 2-byte
+    // current doc is an empty Yjs update, so the first join's empty save must not hide
+    // the fact that the legacy document still has not been restored.
+    const sourceExists = fs.existsSync(sourcePath);
+    let sourceIsEmpty = false;
+    if (sourceExists) {
+      try {
+        sourceIsEmpty = fs.statSync(sourcePath).size <= 2;
+      } catch {
+        sourceIsEmpty = false;
+      }
+    }
     if (
       legacyPath !== sourcePath &&
-      !fs.existsSync(sourcePath) &&
       fs.existsSync(legacyPath) &&
-      !this.recoveryNotices.has(docName)
+      !this.recoveryNotices.has(docName) &&
+      (!sourceExists || sourceIsEmpty)
     ) {
       this.recordRecovery(
         docName,

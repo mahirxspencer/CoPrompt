@@ -10,13 +10,14 @@ export const HASHED_PREFIX = 'x_';
 
 const CANONICAL_ROOM_ID = /^[a-z0-9_-]{1,64}$/;
 const CANONICAL_DOC_NAME = /^[a-z0-9_-]{1,128}$/;
-const DOC_ARTIFACT = /\.bin(?:\.tmp|\.corrupt-\d+|\.replaced-\d+)?$/;
+const DOC_ARTIFACT_SUFFIX = '(?:\\.tmp|\\.corrupt-\\d+|\\.replaced-\\d+)?';
+const DOC_FILE_PARTS = new RegExp(`^(.*\\.bin)${DOC_ARTIFACT_SUFFIX}$`);
 
 /** Room files, including the temp and preserved backups that sit beside them. */
 export const ROOM_FILE_PATTERN = /\.json(?:\.tmp|\.corrupt-\d+|\.foreign-\d+)?$/;
 
 /** Yjs files, including the temp and preserved backups that sit beside them. */
-export const DOC_FILE_PATTERN = DOC_ARTIFACT;
+export const DOC_FILE_PATTERN = new RegExp(`\\.bin${DOC_ARTIFACT_SUFFIX}$`);
 
 /** `data/` beside the process, which is also what the test fixtures change. */
 export function dataPath(...segments: string[]): string {
@@ -66,14 +67,18 @@ export function legacyDocFileName(docName: string): string {
   return `${docName.replace(/[^a-zA-Z0-9_-]/g, '_')}.bin`;
 }
 
+/** The `.bin` filename without its temp or preserved suffix. */
+export function docFileBase(fileName: string): string | null {
+  const match = DOC_FILE_PARTS.exec(fileName);
+  return match ? match[1] : null;
+}
+
 /**
  * The room named by a Yjs file on disk, when that file is a shared-prompt document
  * (including a temp or preserved backup of one).
  */
 export function roomIdFromDocFile(fileName: string): string | null {
   if (!fileName.startsWith(PROMPT_DOC_PREFIX)) return null;
-  const match = /^(.*)\.bin(?:\.tmp|\.corrupt-\d+|\.replaced-\d+)?$/.exec(
-    fileName.slice(PROMPT_DOC_PREFIX.length)
-  );
-  return match ? match[1] : null;
+  const base = docFileBase(fileName);
+  return base ? base.slice(PROMPT_DOC_PREFIX.length, -'.bin'.length) : null;
 }
