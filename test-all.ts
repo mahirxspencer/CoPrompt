@@ -1,5 +1,7 @@
-import { spawn, execSync } from 'child_process';
+import { spawn, execFileSync, execSync } from 'child_process';
+import crypto from 'crypto';
 import net from 'net';
+import os from 'os';
 import WebSocket from 'ws';
 import * as Y from 'yjs';
 import { WebsocketProvider } from 'y-websocket';
@@ -1268,6 +1270,82 @@ function testSocketClientStreamErrors() {
   console.log('✅ Stream errors reject partial replies, with or without a message id');
 }
 
+// 19. Test the data cleanup script: hashed test rooms must not survive `npm run clean`
+function testCleanDataScript() {
+  console.log('\n--- 19. Testing the data cleanup script ---');
+  const fixture = fs.mkdtempSync(path.join(os.tmpdir(), 'coprompt-clean-'));
+  const roomsDir = path.join(fixture, 'data', 'rooms');
+  const docsDir = path.join(fixture, 'data', 'ydocs');
+  fs.mkdirSync(roomsDir, { recursive: true });
+  fs.mkdirSync(docsDir, { recursive: true });
+
+  const scriptPath = path.resolve(process.cwd(), 'scripts', 'clean-data.mjs');
+  const hash = (value: string) => crypto.createHash('sha256').update(value).digest('hex');
+  const writeRoom = (file: string, id: string, raw?: string) =>
+    fs.writeFileSync(path.join(roomsDir, file), raw ?? JSON.stringify({ id, messages: [] }));
+  const writeDoc = (file: string) =>
+    fs.writeFileSync(path.join(docsDir, file), Buffer.from([0, 0]));
+
+  try {
+    writeRoom('test-plain.json', 'test-plain');
+    writeRoom('test-tmp.json.tmp', 'test-tmp');
+    writeRoom(`x_${hash('test-a/b')}.json`, 'test-a/b');
+    writeRoom('real.json', 'real');
+    writeRoom(`x_${hash('a b')}.json`, 'a b');
+    // A preserved file keeps the id of the room it really belongs to.
+    writeRoom(`x_${hash('test-foreign')}.json.foreign-1`, 'real');
+    // Nothing readable names the owner of a damaged hashed backup, so it must stay.
+    writeRoom(`x_${hash('test-c')}.json.corrupt-1`, '', '{not json');
+
+    writeDoc('coprompt-room-test-plain.bin');
+    writeDoc('coprompt-room-test-tmp.bin.tmp');
+    writeDoc(`x_${hash('coprompt-room-test-a/b')}.bin`);
+    writeDoc('coprompt-room-real.bin');
+    writeDoc(`x_${hash('coprompt-room-a b')}.bin`);
+
+    let refused = false;
+    try {
+      execFileSync(process.execPath, [scriptPath, '--all'], { cwd: fixture, stdio: 'pipe' });
+    } catch {
+      refused = true;
+    }
+    if (!refused) {
+      throw new Error('The cleanup script deleted every room without --force');
+    }
+
+    execFileSync(process.execPath, [scriptPath], { cwd: fixture, stdio: 'pipe' });
+
+    const roomsLeft = fs.readdirSync(roomsDir).sort();
+    const expectedRooms = [
+      'real.json',
+      `x_${hash('a b')}.json`,
+      `x_${hash('test-c')}.json.corrupt-1`,
+      `x_${hash('test-foreign')}.json.foreign-1`,
+    ].sort();
+    if (roomsLeft.join('|') !== expectedRooms.join('|')) {
+      throw new Error(`npm run clean left the wrong room files: ${roomsLeft.join(', ')}`);
+    }
+
+    const docsLeft = fs.readdirSync(docsDir).sort();
+    const expectedDocs = ['coprompt-room-real.bin', `x_${hash('coprompt-room-a b')}.bin`].sort();
+    if (docsLeft.join('|') !== expectedDocs.join('|')) {
+      throw new Error(`npm run clean left the wrong Yjs docs: ${docsLeft.join(', ')}`);
+    }
+    console.log('✅ Hashed test rooms and their Yjs docs are cleaned; real rooms are kept');
+
+    execFileSync(process.execPath, [scriptPath, '--all', '--force'], {
+      cwd: fixture,
+      stdio: 'pipe',
+    });
+    if (fs.readdirSync(roomsDir).length !== 0 || fs.readdirSync(docsDir).length !== 0) {
+      throw new Error('npm run clean:all did not remove every artifact');
+    }
+    console.log('✅ npm run clean:all still removes every room and Yjs doc');
+  } finally {
+    fs.rmSync(fixture, { recursive: true, force: true });
+  }
+}
+
 async function main() {
   const TEST_PORT = await getAvailablePort();
   const roomWsUrl = `ws://localhost:${TEST_PORT}/ws`;
@@ -1322,6 +1400,7 @@ async function main() {
     testSocketClientStreamErrors();
     await testReloadedSocketTakesOver(roomWsUrl);
     await testReconnectKeepsViewedBranch(roomWsUrl);
+    testCleanDataScript();
   } catch (err) {
     testError = err;
   } finally {
