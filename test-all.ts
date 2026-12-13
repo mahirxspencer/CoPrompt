@@ -41,6 +41,7 @@ import {
 import { DEFAULT_CONFIG, getModelSelectOptions, PRESET_MODELS } from './src/lib/constants';
 import { seedSystemPrompt } from './src/lib/seedSystemPrompt';
 import { exportRoomToMarkdown } from './src/lib/exportUtils';
+import { decodeRoomId, roomPath } from './src/lib/roomPath';
 import {
   detectProviderFromKey,
   incompatibleModelReason,
@@ -1715,6 +1716,299 @@ function testYjsRecoveryScript() {
   }
 }
 
+// 21. Saved-room discovery and safe deletion over HTTP
+async function testRoomDiscoveryAndDeletion(roomWsUrl: string, yjsWsUrl: string, httpBase: string) {
+  console.log('\n--- 21. Testing saved-room discovery & safe deletion ---');
+
+  if (roomPath('a/b') !== '/room/a%2Fb' || decodeRoomId('a%2Fb') !== 'a/b') {
+    throw new Error('Room URL encoding does not round-trip an id with a slash');
+  }
+  if (decodeRoomId('plain') !== 'plain' || decodeRoomId('100%') !== '100%') {
+    throw new Error('Room id decoding changed a normal id or failed on a literal %');
+  }
+  console.log('✅ Room URLs encode a slash and decode it back to the same room id');
+
+  const fetchRooms = async (): Promise<any[]> => {
+    const res = await fetch(`${httpBase}/rooms`);
+    if (!res.ok) throw new Error(`Room list returned ${res.status}`);
+    const data = await res.json();
+    if (!Array.isArray(data.rooms)) throw new Error('Room list was not an array');
+    return data.rooms;
+  };
+
+  const waitForParticipants = async (roomId: string, expected: number) => {
+    const start = Date.now();
+    while (Date.now() - start < 10000) {
+      const room = (await fetchRooms()).find((entry) => entry.id === roomId);
+      if (room && room.activeParticipants === expected) return;
+      await sleep(100);
+    }
+    throw new Error(`Room ${roomId} never reported ${expected} active participant(s)`);
+  };
+
+  const roomId = 'test-discovery-' + Date.now();
+  const roomFile = path.join(DATA_ROOMS_DIR, roomFileName(roomId));
+  const docFile = path.join(DATA_YDOCS_DIR, docFileName(promptDocName(roomId)));
+
+  // A normal visit creates and saves the room. Close the socket like a browser leaving.
+  const creator = new WebSocket(roomWsUrl);
+  await new Promise<void>((resolve, reject) => {
+    creator.once('open', () => resolve());
+    creator.once('error', reject);
+  });
+  creator.send(
+    JSON.stringify({
+      type: 'JOIN_ROOM',
+      roomId,
+      participant: { clientId: 'discovery_creator', name: 'Alice', color: '#3b82f6' },
+    })
+  );
+  await sleep(300);
+  creator.send(
+    JSON.stringify({
+      type: 'SEND_MESSAGE',
+      message: {
+        parentId: null,
+        role: 'user',
+        authorName: 'Alice',
+        content: 'Saved room preview text',
+      },
+    })
+  );
+  await until('the room to be saved', () => fs.existsSync(roomFile));
+  creator.close();
+
+  const listed = (await fetchRooms()).find((entry) => entry.id === roomId);
+  if (!listed) throw new Error('A saved room did not appear in the room list');
+  if (listed.preview !== 'Saved room preview text') {
+    throw new Error(`Room preview was wrong: ${JSON.stringify(listed.preview)}`);
+  }
+  if (listed.messageCount !== 1) {
+    throw new Error(`Room list reported ${listed.messageCount} messages, expected 1`);
+  }
+  if (!(listed.updatedAt > 0)) throw new Error('Room list did not report a saved time');
+  if (listed.activeParticipants !== 0) throw new Error('An empty room reported live participants');
+  console.log('✅ A saved room appears with its prompt preview, message count and update time');
+
+  // Someone joining the room must block deletion: their tab still holds the state.
+  const viewer = new WebSocket(roomWsUrl);
+  await new Promise<void>((resolve, reject) => {
+    viewer.once('open', () => resolve());
+    viewer.once('error', reject);
+  });
+  viewer.send(
+    JSON.stringify({
+      type: 'JOIN_ROOM',
+      roomId,
+      participant: { clientId: 'discovery_viewer', name: 'Bob', color: '#10b981' },
+    })
+  );
+  await waitForParticipants(roomId, 1);
+  const liveDelete = await fetch(`${httpBase}/rooms/${encodeURIComponent(roomId)}`, {
+    method: 'DELETE',
+  });
+  const liveBody: any = await liveDelete.json();
+  if (liveDelete.status !== 409 || !/still in this room/i.test(liveBody?.error || '')) {
+    throw new Error(`Deleting a live room was not refused: ${liveDelete.status} ${JSON.stringify(liveBody)}`);
+  }
+  if (!fs.existsSync(roomFile)) throw new Error('A refused delete still removed the room file');
+  console.log('✅ Deletion is refused while a client is inside the room');
+
+  // The shared prompt document is part of the room and must go with it.
+  const ydoc = new Y.Doc();
+  const yProvider = new WebsocketProvider(yjsWsUrl, promptDocName(roomId), ydoc, {
+    WebSocketPolyfill: WebSocket as any,
+  });
+  await new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('Yjs provider did not sync')), 5000);
+    yProvider.once('sync', () => {
+      clearTimeout(timer);
+      resolve();
+    });
+  });
+  ydoc.getText('prompt').insert(0, 'Shared prompt that must be deleted');
+  await until('the shared prompt file to be saved', () => fs.existsSync(docFile));
+  yProvider.destroy();
+
+  viewer.close();
+  await waitForParticipants(roomId, 0);
+
+  const deleted = await fetch(`${httpBase}/rooms/${encodeURIComponent(roomId)}`, {
+    method: 'DELETE',
+  });
+  const deleteBody: any = await deleted.json();
+  if (deleted.status !== 200) {
+    throw new Error(`Deleting an empty room failed: ${deleted.status} ${JSON.stringify(deleteBody)}`);
+  }
+  if (!Array.isArray(deleteBody.removed) || deleteBody.removed.length < 2) {
+    throw new Error(`Delete did not report the room and prompt files: ${JSON.stringify(deleteBody)}`);
+  }
+  if (fs.existsSync(roomFile)) throw new Error('The saved room file still exists after delete');
+  if (fs.existsSync(docFile)) throw new Error('The shared prompt file still exists after delete');
+  if ((await fetchRooms()).some((entry) => entry.id === roomId)) {
+    throw new Error('A deleted room still appears in the room list');
+  }
+  const secondDelete = await fetch(`${httpBase}/rooms/${encodeURIComponent(roomId)}`, {
+    method: 'DELETE',
+  });
+  if (secondDelete.status !== 404) {
+    throw new Error(`Deleting a missing room returned ${secondDelete.status}, expected 404`);
+  }
+  console.log('✅ Deleting an empty room removes its JSON and shared prompt, and a repeat says 404');
+
+  // Rooms saved before the hashed naming scheme are still listed and can be deleted.
+  const legacyId = `test/discovery-legacy-${Date.now()}`;
+  const legacyFile = path.join(DATA_ROOMS_DIR, legacyRoomFileName(legacyId));
+  fs.writeFileSync(
+    legacyFile,
+    JSON.stringify({
+      id: legacyId,
+      config: { ...DEFAULT_CONFIG },
+      messages: [
+        {
+          id: 'legacy_prompt',
+          parentId: null,
+          role: 'user',
+          authorName: 'Alice',
+          content: 'Legacy saved room',
+          createdAt: Date.now(),
+        },
+      ],
+      marginComments: [],
+    })
+  );
+  const legacyListed = (await fetchRooms()).find((entry) => entry.id === legacyId);
+  if (!legacyListed || legacyListed.preview !== 'Legacy saved room') {
+    throw new Error('A room under its legacy sanitized filename was not listed');
+  }
+  const legacyDelete = await fetch(`${httpBase}/rooms/${encodeURIComponent(legacyId)}`, {
+    method: 'DELETE',
+  });
+  if (legacyDelete.status !== 200 || fs.existsSync(legacyFile)) {
+    throw new Error(`Deleting a legacy room failed: ${legacyDelete.status}`);
+  }
+  console.log('✅ A legacy-named room is listed and deleted by its stored id');
+
+  // Unreadable room files are never listed, and a direct delete must not remove them.
+  const brokenId = 'test-discovery-broken-' + Date.now();
+  const brokenFile = path.join(DATA_ROOMS_DIR, roomFileName(brokenId));
+  fs.writeFileSync(brokenFile, '{ this is not room JSON');
+  if ((await fetchRooms()).some((entry) => entry.id === brokenId)) {
+    throw new Error('An unreadable room file was listed as a room');
+  }
+  const brokenDelete = await fetch(`${httpBase}/rooms/${encodeURIComponent(brokenId)}`, {
+    method: 'DELETE',
+  });
+  const brokenBody: any = await brokenDelete.json();
+  if (brokenDelete.status !== 409 || !fs.existsSync(brokenFile)) {
+    throw new Error(
+      `Deleting an unreadable room file was not refused: ${brokenDelete.status} ${JSON.stringify(brokenBody)}`
+    );
+  }
+  fs.unlinkSync(brokenFile);
+  console.log('✅ Unreadable room files are not listed and are never deleted unverified');
+
+  // An id can never be used to escape data/rooms.
+  const guardFile = path.join(process.cwd(), `tmp-delete-guard-${Date.now()}.txt`);
+  fs.writeFileSync(guardFile, 'keep me');
+  const traversalId = `../${path.basename(guardFile, '.txt')}`;
+  const traversal = await fetch(`${httpBase}/rooms/${encodeURIComponent(traversalId)}`, {
+    method: 'DELETE',
+  });
+  if (traversal.status !== 404 || !fs.existsSync(guardFile)) {
+    throw new Error(`A traversal-shaped room id deleted a file outside data/rooms (${traversal.status})`);
+  }
+  fs.unlinkSync(guardFile);
+  console.log('✅ A traversal-shaped room id cannot delete a file outside data/rooms');
+
+  // Only the CoPrompt page's host may use the room API. Another website is refused
+  // before any method runs; the app itself may use another port of the same host.
+  const evilOrigin = 'https://evil.example';
+  const evilList = await fetch(`${httpBase}/rooms`, { headers: { Origin: evilOrigin } });
+  if (evilList.status !== 403) {
+    throw new Error(`A cross-host room list was not refused: ${evilList.status}`);
+  }
+  const evilPreflight = await fetch(`${httpBase}/rooms/any`, {
+    method: 'OPTIONS',
+    headers: { Origin: evilOrigin, 'Access-Control-Request-Method': 'DELETE' },
+  });
+  if (evilPreflight.status !== 403) {
+    throw new Error(`A cross-host delete preflight was not refused: ${evilPreflight.status}`);
+  }
+  const evilShutdown = await fetch(`${httpBase}/shutdown`, {
+    method: 'POST',
+    headers: { Origin: evilOrigin },
+  });
+  if (evilShutdown.status !== 403) {
+    throw new Error(`A cross-host shutdown was not refused: ${evilShutdown.status}`);
+  }
+  const sameHost = await fetch(`${httpBase}/rooms`, {
+    headers: { Origin: 'http://localhost:4242' },
+  });
+  if (!sameHost.ok || sameHost.headers.get('access-control-allow-origin') !== 'http://localhost:4242') {
+    throw new Error('A page on the same host but another port could not read the room list');
+  }
+  console.log('✅ The room API refuses other hosts and allows this host on any port');
+
+  // The saved temp file of a canonical room must survive deleting an unsafe-id room
+  // whose legacy name happens to be that canonical room.
+  const unsafeId = `test/discovery-tmp-${Date.now()}`;
+  const canonicalId = legacyRoomFileName(unsafeId).replace(/\.json$/, '');
+  const roomConfig = { ...DEFAULT_CONFIG };
+  persistence.saveRoom(unsafeId, roomConfig, [], []);
+  persistence.saveRoom(canonicalId, roomConfig, [], []);
+  const canonicalTmp = path.join(DATA_ROOMS_DIR, `${roomFileName(canonicalId)}.tmp`);
+  fs.writeFileSync(canonicalTmp, 'belongs to the canonical room');
+  const unsafeDelete = await fetch(`${httpBase}/rooms/${encodeURIComponent(unsafeId)}`, {
+    method: 'DELETE',
+  });
+  if (unsafeDelete.status !== 200) {
+    throw new Error(`Deleting an unsafe-id room failed: ${unsafeDelete.status}`);
+  }
+  if (!fs.existsSync(canonicalTmp)) {
+    throw new Error("Deleting an unsafe-id room removed another room's temp save");
+  }
+  fs.unlinkSync(canonicalTmp);
+  const canonicalDelete = await fetch(`${httpBase}/rooms/${encodeURIComponent(canonicalId)}`, {
+    method: 'DELETE',
+  });
+  if (canonicalDelete.status !== 200) {
+    throw new Error(`Cleaning up the canonical test room failed: ${canonicalDelete.status}`);
+  }
+  console.log("✅ Deleting a room cannot remove another room's temp save");
+
+  // A preserved unreadable backup stays on disk, and the response says so.
+  const keptId = 'test-discovery-kept-' + Date.now();
+  persistence.saveRoom(keptId, roomConfig, [], []);
+  const backupFile = path.join(DATA_ROOMS_DIR, `${roomFileName(keptId)}.corrupt-123456`);
+  fs.writeFileSync(backupFile, 'unreadable backup');
+  const keptDelete = await fetch(`${httpBase}/rooms/${encodeURIComponent(keptId)}`, {
+    method: 'DELETE',
+  });
+  const keptBody: any = await keptDelete.json();
+  if (
+    keptDelete.status !== 200 ||
+    !Array.isArray(keptBody.kept) ||
+    !keptBody.kept.includes(path.basename(backupFile)) ||
+    !fs.existsSync(backupFile)
+  ) {
+    throw new Error(`A preserved backup was not kept and reported: ${JSON.stringify(keptBody)}`);
+  }
+  fs.unlinkSync(backupFile);
+  console.log('✅ A preserved unreadable backup is kept and reported, never deleted silently');
+
+  // A room id long enough to be hashed can still be deleted; list and delete agree.
+  const longId = `test-${'a'.repeat(300)}-${Date.now()}`;
+  persistence.saveRoom(longId, roomConfig, [], []);
+  const longDelete = await fetch(`${httpBase}/rooms/${encodeURIComponent(longId)}`, {
+    method: 'DELETE',
+  });
+  if (longDelete.status !== 200) {
+    throw new Error(`A long room id listed by the server could not be deleted: ${longDelete.status}`);
+  }
+  console.log('✅ A long room id listed by the server can be deleted');
+}
+
 async function main() {
   const TEST_PORT = await getAvailablePort();
   const roomWsUrl = `ws://localhost:${TEST_PORT}/ws`;
@@ -1771,6 +2065,11 @@ async function main() {
     await testReconnectKeepsViewedBranch(roomWsUrl);
     testCleanDataScript();
     testYjsRecoveryScript();
+    await testRoomDiscoveryAndDeletion(
+      roomWsUrl,
+      yjsWsUrl,
+      `http://localhost:${TEST_PORT}`
+    );
   } catch (err) {
     testError = err;
   } finally {

@@ -5,6 +5,7 @@ import * as Y from 'yjs';
 import { WebsocketProvider } from 'y-websocket';
 import { Participant } from '@/types/room';
 import { PROMPT_DOC_PREFIX } from '@/lib/constants';
+import { serverWsBase } from '@/lib/serverUrl';
 
 interface UseYjsDocReturn {
   doc: Y.Doc | null;
@@ -22,10 +23,7 @@ export function useYjsDoc(roomId: string, participant: Participant | null): UseY
     if (!roomId) return;
 
     const ydoc = new Y.Doc();
-    const serverHost = typeof window !== 'undefined'
-      ? `${window.location.hostname}:3001`
-      : 'localhost:3001';
-    const wsUrl = `ws://${serverHost}/yjs`;
+    const wsUrl = `${serverWsBase()}/yjs`;
 
     const wsProvider = new WebsocketProvider(
       wsUrl,

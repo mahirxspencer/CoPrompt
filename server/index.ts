@@ -5,6 +5,7 @@ import { handleYjsConnection } from './yjsHandler';
 import { streamSingleModelResponse } from './llmStreamer';
 import { WsClientMessage, Participant } from '../src/types/room';
 import { yjsPersistence } from './yjsPersistence';
+import { persistence } from './persistence';
 import { promptRoomId } from './storagePaths';
 
 const PORT = parseInt(process.env.PORT || '3001', 10);
@@ -19,10 +20,44 @@ const notifyPromptRoom = (docName: string, notice: string) => {
 yjsPersistence.setRecoveryNotifier(notifyPromptRoom);
 yjsPersistence.setSaveFailureNotifier(notifyPromptRoom);
 
-const server = http.createServer((req, res) => {
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
+const sendJson = (res: http.ServerResponse, status: number, body: unknown) => {
+  res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+  res.end(JSON.stringify(body));
+};
+
+/**
+ * A browser may call the room API only from a page served by the same host, on any
+ * port (Next.js runs on 3000/3100, this server on 3001). Without this check, every
+ * website the user visits could list and delete local rooms through the wildcard CORS
+ * policy. Requests with no Origin - curl, tests, server-side scripts - are allowed.
+ */
+function isSameHostRequest(req: http.IncomingMessage): boolean {
+  const origin = req.headers.origin;
+  if (!origin) return true;
+  try {
+    const originHost = new URL(origin).hostname;
+    const requestHost = new URL(`http://${req.headers.host || 'localhost'}`).hostname;
+    return originHost === requestHost;
+  } catch {
+    return false;
+  }
+}
+
+function applyCorsHeaders(req: http.IncomingMessage, res: http.ServerResponse): void {
+  const origin = req.headers.origin;
+  if (!origin || !isSameHostRequest(req)) return;
+  res.setHeader('Access-Control-Allow-Origin', origin);
+  res.setHeader('Access-Control-Allow-Methods', 'GET, DELETE, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+  res.setHeader('Vary', 'Origin');
+}
+
+const server = http.createServer((req, res) => {
+  if (!isSameHostRequest(req)) {
+    sendJson(res, 403, { error: 'This request did not come from the CoPrompt page.' });
+    return;
+  }
+  applyCorsHeaders(req, res);
 
   if (req.method === 'OPTIONS') {
     res.writeHead(204);
@@ -30,20 +65,76 @@ const server = http.createServer((req, res) => {
     return;
   }
 
-  if (req.url === '/health') {
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ status: 'ok', server: 'CoPrompt Real-Time Server', timestamp: Date.now() }));
+  const url = new URL(req.url || '/', 'http://localhost');
+
+  if (req.method === 'GET' && url.pathname === '/health') {
+    sendJson(res, 200, { status: 'ok', server: 'CoPrompt Real-Time Server', timestamp: Date.now() });
     return;
   }
 
-  if (req.url === '/shutdown') {
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ status: 'shutting_down' }));
+  // POST only: a cross-site image or link cannot stop the server.
+  if (req.method === 'POST' && url.pathname === '/shutdown') {
+    sendJson(res, 200, { status: 'shutting_down' });
     setTimeout(() => {
       console.log('🛑 CoPrompt Real-Time Server shutting down...');
       yjsPersistence.flushAll();
       process.exit(0);
     }, 200);
+    return;
+  }
+
+  // Saved-room discovery for the landing page. Reading never loads a room into memory
+  // and never edits files, so a stale or unreadable room cannot take the server down.
+  if (req.method === 'GET' && url.pathname === '/rooms') {
+    const rooms = persistence.listRooms().map((room) => ({
+      ...room,
+      activeParticipants: roomManager.getParticipantCount(room.id),
+    }));
+    sendJson(res, 200, { rooms });
+    return;
+  }
+
+  const deleteMatch = /^\/rooms\/([^/]+)$/.exec(url.pathname);
+  if (req.method === 'DELETE' && deleteMatch) {
+    let roomId: string;
+    try {
+      roomId = decodeURIComponent(deleteMatch[1]);
+    } catch {
+      sendJson(res, 400, { error: 'The room id is not valid.' });
+      return;
+    }
+    if (!roomId) {
+      sendJson(res, 400, { error: 'The room id is not valid.' });
+      return;
+    }
+
+    // Deleting under a live room would leave its clients writing to files that are
+    // gone, and a generation in flight would save the room back after the delete.
+    const refusal = roomManager.getDeleteRefusal(roomId);
+    if (refusal) {
+      sendJson(res, 409, { error: refusal });
+      return;
+    }
+
+    const roomFiles = persistence.deleteRoom(roomId);
+    if (roomFiles.removed.length === 0) {
+      sendJson(res, roomFiles.kept.length > 0 ? 409 : 404, {
+        error:
+          roomFiles.kept.length > 0
+            ? 'The saved file for this room could not be read, so it was not deleted. Recover it in data/rooms.'
+            : 'That room is not saved on this machine.',
+      });
+      return;
+    }
+
+    const docs = yjsPersistence.removeRoomDocs(roomId);
+    roomManager.forgetRoom(roomId);
+    console.log(`[Server] Deleted saved room ${roomId}`);
+    sendJson(res, 200, {
+      id: roomId,
+      removed: [...roomFiles.removed, ...docs.removed],
+      kept: [...roomFiles.kept, ...docs.kept],
+    });
     return;
   }
 

@@ -149,6 +149,35 @@ export class RoomManager {
     }
   }
 
+  /** Live viewers in a room; used by the saved-room list and its delete guard. */
+  public getParticipantCount(roomId: string): number {
+    return this.rooms.get(roomId)?.participants.size ?? 0;
+  }
+
+  /** Why a saved room must not be deleted right now, or null when deletion is safe. */
+  public getDeleteRefusal(roomId: string): string | null {
+    const room = this.rooms.get(roomId);
+    if (!room) return null;
+    if (room.participants.size > 0) {
+      return 'Someone is still in this room. Ask them to leave before you delete it.';
+    }
+    if (room.isGenerating) {
+      return 'A response is still generating in this room. Stop it before you delete the room.';
+    }
+    return null;
+  }
+
+  /**
+   * Drops a deleted room from memory. Without this, a later join would serve the old
+   * copy and save it again, so the room would come back after its files were removed.
+   */
+  public forgetRoom(roomId: string): void {
+    const room = this.rooms.get(roomId);
+    if (room?.abortController) room.abortController.abort();
+    this.rooms.delete(roomId);
+    this.saveFailureNotified.delete(roomId);
+  }
+
   /** True only for the socket that currently owns this participant identity. */
   public isCurrentConnection(roomId: string, clientId: string, ws: WebSocket): boolean {
     return this.rooms.get(roomId)?.participants.get(clientId)?.ws === ws;
