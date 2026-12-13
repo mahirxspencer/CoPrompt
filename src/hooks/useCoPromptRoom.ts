@@ -12,6 +12,7 @@ import {
   DeleteMode
 } from '@/types/room';
 import { DEFAULT_CONFIG } from '@/lib/constants';
+import { serverWsBase } from '@/lib/serverUrl';
 import { Notice, isNoticeCurrent, pushNotice, scheduleNoticeDismiss } from '@/lib/notice';
 
 interface UseCoPromptRoomReturn {
@@ -112,11 +113,7 @@ export function useCoPromptRoom(
     let isSubscribed = true;
 
     function connect() {
-      const wsUrl =
-        wsUrlOverride ??
-        (typeof window !== 'undefined'
-          ? `ws://${window.location.hostname}:3001/ws`
-          : 'ws://localhost:3001/ws');
+      const wsUrl = wsUrlOverride ?? `${serverWsBase()}/ws`;
 
       const ws = new WebSocket(wsUrl);
       wsRef.current = ws;

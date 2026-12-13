@@ -12,6 +12,7 @@ import { useYjsDoc } from '@/hooks/useYjsDoc';
 import { useCoPromptRoom } from '@/hooks/useCoPromptRoom';
 import { Participant, ApiProviderChoice } from '@/types/room';
 import { getRandomFunName, getRandomParticipantColor, generateShortId } from '@/lib/colors';
+import { decodeRoomId } from '@/lib/roomPath';
 import {
   incompatibleModelReason,
   isModelBlockedForProvider,
@@ -20,7 +21,8 @@ import {
 
 export default function RoomPage() {
   const params = useParams();
-  const roomId = (params?.id as string) || 'default';
+  // `useParams` keeps a `%2F` encoded; decode it so `/room/a%2Fb` is room `a/b`.
+  const roomId = decodeRoomId((params?.id as string) || 'default');
 
   const [participant, setParticipant] = useState<Participant | null>(null);
   const [apiKey, setApiKey] = useState<string>('');

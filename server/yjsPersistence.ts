@@ -1,7 +1,7 @@
 import fs from 'fs';
 import path from 'path';
 import * as Y from 'yjs';
-import { dataPath, docFileName, legacyDocFileName } from './storagePaths';
+import { dataPath, docFileName, legacyDocFileName, promptDocName } from './storagePaths';
 
 const DOCS_DIR = dataPath('ydocs');
 const WRITE_DEBOUNCE_MS = 300;
@@ -24,6 +24,8 @@ class YjsPersistence {
   private docs: Map<string, Y.Doc> = new Map();
   /** Corrupt documents we could not move aside; never overwrite the only copy. */
   private protectedDocs = new Set<string>();
+  /** Documents removed with their room; a late write must not recreate the file. */
+  private suppressedDocs = new Set<string>();
   private recoveryNotices = new Map<string, string>();
   private saveFailures = new Map<string, string>();
   private recoveryNotifier: RecoveryNotifier | null = null;
@@ -82,6 +84,8 @@ class YjsPersistence {
 
   public bindState(docName: string, ydoc: Y.Doc): void {
     this.docs.set(docName, ydoc);
+    // A fresh connection after a room delete starts a new saved document.
+    this.suppressedDocs.delete(docName);
     const sourcePath = this.getFilePath(docName);
     const legacyPath = path.join(DOCS_DIR, legacyDocFileName(docName));
     // An older sanitized name cannot prove which colliding room it belongs to, so it
@@ -154,6 +158,7 @@ class YjsPersistence {
   }
 
   private scheduleWrite(docName: string): void {
+    if (this.suppressedDocs.has(docName)) return;
     const entry = this.entries.get(docName) || {};
     if (entry.timer) clearTimeout(entry.timer);
     entry.timer = setTimeout(() => {
@@ -168,6 +173,9 @@ class YjsPersistence {
    * so it must return a promise even though the write itself is synchronous.
    */
   public async writeState(docName: string, ydoc?: Y.Doc): Promise<void> {
+    // y-websocket writes on the last disconnect. If that close lands after the room was
+    // deleted, writing would put the document back on disk and bring the room back.
+    if (this.suppressedDocs.has(docName)) return;
     const doc = ydoc || this.docs.get(docName);
     if (!doc) return;
 
@@ -223,6 +231,74 @@ class YjsPersistence {
         'The shared prompt document could not be saved. Changes to it are at risk; free up disk space or check permissions in data/ydocs.'
       );
     }
+  }
+
+  /**
+   * Removes one room's shared-prompt document and its own temp/replaced artifacts.
+   * A legacy sanitized document stays because its ownership cannot be proven, and an
+   * unreadable `.corrupt-*` backup stays for recovery; both are reported in `kept`.
+   * Pending debounced writes are cancelled and the bound doc is destroyed first, so a
+   * write that was already in flight can not recreate the file after this returns.
+   */
+  public removeRoomDocs(roomId: string): { removed: string[]; kept: string[] } {
+    const docName = promptDocName(roomId);
+    this.suppressedDocs.add(docName);
+
+    const entry = this.entries.get(docName);
+    if (entry?.timer) clearTimeout(entry.timer);
+    this.entries.delete(docName);
+    const doc = this.docs.get(docName);
+    this.docs.delete(docName);
+    if (doc) {
+      try {
+        doc.destroy();
+      } catch (err) {
+        console.error(`[YjsPersistence] Failed to destroy doc "${docName}":`, err);
+      }
+    }
+    this.recoveryNotices.delete(docName);
+    this.saveFailures.delete(docName);
+
+    const base = docFileName(docName);
+    const removed: string[] = [];
+    const kept: string[] = [];
+    let files: string[] = [];
+    try {
+      files = fs.readdirSync(DOCS_DIR);
+    } catch {
+      return { removed, kept };
+    }
+
+    // A legacy sanitized document cannot be proven to belong to this room, so it is
+    // never removed. Report it so a caller can say a recovery copy remains.
+    const legacy = legacyDocFileName(docName);
+    if (legacy !== base && fs.existsSync(path.join(DOCS_DIR, legacy))) {
+      kept.push(legacy);
+    }
+
+    for (const file of files) {
+      if (file !== base && !file.startsWith(`${base}.`)) continue;
+      // Only artifacts that belong to this exact document are deleted. A corrupt
+      // backup is unreadable, so it is left for `npm run clean:all` or manual recovery.
+      const isMine =
+        file === base || file === `${base}.tmp` || file.startsWith(`${base}.replaced-`);
+      if (!isMine) {
+        kept.push(file);
+        continue;
+      }
+
+      const filePath = path.join(DOCS_DIR, file);
+      try {
+        fs.unlinkSync(filePath);
+        removed.push(file);
+        this.protectedDocs.delete(filePath);
+      } catch (err) {
+        console.error(`[YjsPersistence] Failed to delete doc file ${filePath}:`, err);
+        kept.push(file);
+      }
+    }
+
+    return { removed, kept };
   }
 
   /** Writes every loaded document immediately (used on shutdown). */

@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useEffect } from 'react';
+import React, { useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import {
   Sparkles,
@@ -10,18 +10,16 @@ import {
   Zap,
   EyeOff,
   GitBranch,
-  Key,
-  ShieldCheck,
-  CheckCircle2
 } from 'lucide-react';
+import { SavedRooms } from '@/components/SavedRooms';
 import { getRandomFunName, getRandomParticipantColor, generateShortId, PARTICIPANT_COLORS } from '@/lib/colors';
+import { roomPath } from '@/lib/roomPath';
 
 export default function LandingPage() {
   const router = useRouter();
   const [name, setName] = useState('');
   const [selectedColor, setSelectedColor] = useState(PARTICIPANT_COLORS[0]);
   const [joinCode, setJoinCode] = useState('');
-  const [recentRooms, setRecentRooms] = useState<string[]>([]);
   const [apiKey, setApiKey] = useState('');
 
   useEffect(() => {
@@ -29,7 +27,6 @@ export default function LandingPage() {
     const savedName = localStorage.getItem('coprompt_user_name');
     const savedColor = localStorage.getItem('coprompt_user_color');
     const savedKey = localStorage.getItem('coprompt_api_key');
-    const savedRecent = localStorage.getItem('coprompt_recent_rooms');
 
     if (savedName) setName(savedName);
     else setName(getRandomFunName());
@@ -38,11 +35,6 @@ export default function LandingPage() {
     else setSelectedColor(getRandomParticipantColor());
 
     if (savedKey) setApiKey(savedKey);
-    if (savedRecent) {
-      try {
-        setRecentRooms(JSON.parse(savedRecent));
-      } catch {}
-    }
   }, []);
 
   const saveProfile = () => {
@@ -55,13 +47,7 @@ export default function LandingPage() {
 
   const handleCreateRoom = () => {
     saveProfile();
-    const newRoomId = generateShortId(6);
-
-    // Save to recents
-    const updated = [newRoomId, ...recentRooms.filter((r) => r !== newRoomId)].slice(0, 5);
-    localStorage.setItem('coprompt_recent_rooms', JSON.stringify(updated));
-
-    router.push(`/room/${newRoomId}`);
+    router.push(roomPath(generateShortId(6)));
   };
 
   const handleJoinRoom = (e: React.FormEvent) => {
@@ -70,10 +56,8 @@ export default function LandingPage() {
     if (!clean) return;
 
     saveProfile();
-    const updated = [clean, ...recentRooms.filter((r) => r !== clean)].slice(0, 5);
-    localStorage.setItem('coprompt_recent_rooms', JSON.stringify(updated));
-
-    router.push(`/room/${clean}`);
+    // A room id may contain a slash or other URL characters; keep it one segment.
+    router.push(roomPath(clean));
   };
 
   return (
@@ -162,25 +146,7 @@ export default function LandingPage() {
             </form>
           </div>
 
-          {/* Recent Rooms */}
-          {recentRooms.length > 0 && (
-            <div className="space-y-2 border-t border-dark-700/80 pt-3">
-              <span className="text-[11px] font-semibold text-gray-400 uppercase tracking-wider">
-                Recent Rooms
-              </span>
-              <div className="flex flex-wrap gap-2">
-                {recentRooms.map((room) => (
-                  <button
-                    key={room}
-                    onClick={() => router.push(`/room/${room}`)}
-                    className="rounded-lg border border-dark-700 bg-dark-800 px-2.5 py-1 text-xs font-mono text-indigo-300 hover:border-indigo-500/50 hover:bg-dark-750 transition"
-                  >
-                    #{room}
-                  </button>
-                ))}
-              </div>
-            </div>
-          )}
+          <SavedRooms />
         </div>
 
         {/* Feature Pills */}

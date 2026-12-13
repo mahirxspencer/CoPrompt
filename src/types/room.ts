@@ -67,6 +67,19 @@ export type RoomData = {
   systemPrompt?: string;
 };
 
+/** One saved room on disk, as the server reports it. */
+export type StoredRoomSummary = {
+  id: string;
+  /** File modification time in milliseconds; 0 when the stat failed. */
+  updatedAt: number;
+  messageCount: number;
+  /** First message text, flattened to one short line; empty for a room with no text. */
+  preview: string;
+};
+
+/** One saved room as the landing page shows it. */
+export type SavedRoom = StoredRoomSummary & { activeParticipants: number };
+
 // WebSocket protocol types
 export type WsClientMessage =
   | { type: 'JOIN_ROOM'; roomId: string; participant: Participant }

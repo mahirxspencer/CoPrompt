@@ -1,8 +1,18 @@
 import fs from 'fs';
 import path from 'path';
-import { RoomConfig, MessageNode, MarginComment, RoomData } from '../src/types/room';
+import {
+  RoomConfig,
+  MessageNode,
+  MarginComment,
+  RoomData,
+  StoredRoomSummary,
+} from '../src/types/room';
 import { DEFAULT_CONFIG, resolveModelId } from '../src/lib/constants';
-import { dataPath, legacyRoomFileName, roomFileName } from './storagePaths';
+import { dataPath, legacyRoomFileName, roomFileName, ROOM_FILE_PATTERN } from './storagePaths';
+
+function messageHasText(message: MessageNode): boolean {
+  return Boolean(message && typeof message.content === 'string' && message.content.trim());
+}
 
 const DATA_DIR = dataPath('rooms');
 
@@ -142,6 +152,150 @@ export class Persistence {
       marginComments: [],
       systemPrompt: '',
     };
+  }
+
+  /**
+   * Read-only list of saved rooms for the landing page. A file is listed only when its
+   * name is the one `loadRoom` would read for the id stored inside it, so a file that
+   * was preserved for another room (`*.corrupt-*`, `*.foreign-*`) can never appear as
+   * a room that would actually load something else. Unreadable files are skipped, not
+   * moved: listing must never change storage.
+   */
+  public listRooms(): StoredRoomSummary[] {
+    let files: string[];
+    try {
+      files = fs.readdirSync(DATA_DIR);
+    } catch {
+      return [];
+    }
+
+    const found = new Map<string, { summary: StoredRoomSummary; canonical: boolean }>();
+    for (const file of files) {
+      if (!ROOM_FILE_PATTERN.test(file)) continue;
+      if (file.endsWith('.tmp') || /\.corrupt-\d+$/.test(file) || /\.foreign-\d+$/.test(file)) {
+        continue;
+      }
+
+      let data: any;
+      try {
+        data = JSON.parse(fs.readFileSync(path.join(DATA_DIR, file), 'utf-8'));
+      } catch {
+        continue;
+      }
+      if (!data || typeof data.id !== 'string' || data.id.length === 0) continue;
+
+      const canonical = file === roomFileName(data.id);
+      const legacy = file === legacyRoomFileName(data.id);
+      if (!canonical && !legacy) continue;
+
+      const previous = found.get(data.id);
+      // Both names can exist while a genuine legacy room has not been saved again.
+      // loadRoom prefers the current name, so the list must too.
+      if (previous?.canonical && !canonical) continue;
+
+      let updatedAt = 0;
+      try {
+        updatedAt = fs.statSync(path.join(DATA_DIR, file)).mtimeMs;
+      } catch {
+        updatedAt = 0;
+      }
+
+      const messages: MessageNode[] = Array.isArray(data.messages) ? data.messages : [];
+      // Prefer the first prompt, but a room can hold only a reply (an interrupted first
+      // run, a whisper, an import). Showing "No messages yet" beside a positive count
+      // would be wrong, so fall back to the first message with text. Slice before the
+      // whitespace pass so a giant message is never rewritten just for a preview.
+      const previewMessage =
+        messages.find((message) => messageHasText(message) && message.role === 'user') ||
+        messages.find(messageHasText);
+      const preview = (previewMessage?.content || '')
+        .slice(0, 400)
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 100);
+
+      found.set(data.id, {
+        canonical,
+        summary: { id: data.id, updatedAt, messageCount: messages.length, preview },
+      });
+    }
+
+    return Array.from(found.values())
+      .map((entry) => entry.summary)
+      .sort((a, b) => b.updatedAt - a.updatedAt);
+  }
+
+  /**
+   * Deletes the saved JSON for one room. Only a file whose stored id proves ownership
+   * is removed; preserved backups of unreadable or foreign files stay for recovery and
+   * are reported in `kept`. The room's `.tmp` is removed only after a verified file was
+   * deleted, because a failed save can leave one behind.
+   */
+  public deleteRoom(roomId: string): { removed: string[]; kept: string[] } {
+    const removed: string[] = [];
+    const kept: string[] = [];
+
+    for (const filePath of new Set([this.getFilePath(roomId), this.getLegacyFilePath(roomId)])) {
+      if (!fs.existsSync(filePath)) continue;
+
+      let data: any;
+      try {
+        data = JSON.parse(fs.readFileSync(filePath, 'utf-8'));
+      } catch {
+        kept.push(path.basename(filePath));
+        continue;
+      }
+      if (!data || data.id !== roomId) {
+        kept.push(path.basename(filePath));
+        continue;
+      }
+
+      try {
+        fs.unlinkSync(filePath);
+        removed.push(path.basename(filePath));
+        this.protectedRooms.delete(filePath);
+      } catch (err) {
+        console.error(`[Persistence] Failed to delete room file ${filePath}:`, err);
+        kept.push(path.basename(filePath));
+      }
+    }
+
+    if (removed.length > 0) {
+      this.recoveryNotices.delete(roomId);
+      // saveRoom only writes the current name's temp file. A legacy name can belong to
+      // a different canonical room (a/b and a_b share it), so it is never touched.
+      const currentBase = roomFileName(roomId);
+      const tmpPath = path.join(DATA_DIR, `${currentBase}.tmp`);
+      if (fs.existsSync(tmpPath)) {
+        try {
+          fs.unlinkSync(tmpPath);
+          removed.push(`${currentBase}.tmp`);
+        } catch {
+          kept.push(`${currentBase}.tmp`);
+        }
+      }
+
+      // Preserved backups are recovery copies, not the live room. They stay on disk and
+      // are reported so the caller knows the delete left something behind.
+      let artifacts: string[] = [];
+      try {
+        artifacts = fs.readdirSync(DATA_DIR);
+      } catch {
+        artifacts = [];
+      }
+      for (const base of new Set([roomFileName(roomId), legacyRoomFileName(roomId)])) {
+        for (const file of artifacts) {
+          if (
+            (file.startsWith(`${base}.corrupt-`) || file.startsWith(`${base}.foreign-`)) &&
+            !kept.includes(file)
+          ) {
+            kept.push(file);
+          }
+        }
+      }
+    }
+
+    return { removed, kept };
   }
 
   public saveRoom(
