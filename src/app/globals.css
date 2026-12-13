@@ -34,6 +34,9 @@ body {
 .tiptap {
   outline: none;
   min-height: 100%;
+  /* Headroom for collaborator name chips, which sit above the first line.
+     Without it the scroll container clips the chip and only a sliver shows. */
+  padding-top: 1.15rem;
 }
 
 .tiptap p.is-editor-empty:first-child::before {
