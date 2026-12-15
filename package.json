@@ -2,6 +2,7 @@
   "name": "coprompt",
   "version": "0.1.0",
   "private": true,
+  "license": "MIT",
   "scripts": {
     "dev": "concurrently -n \"SERVER,NEXT\" -c \"magenta,cyan\" \"npm run dev:server\" \"npm run dev:next\"",
     "dev:server": "tsx watch server/index.ts",
