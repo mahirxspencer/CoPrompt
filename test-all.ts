@@ -2028,6 +2028,9 @@ async function main() {
       GEMINI_API_KEY: '',
     },
     shell: true,
+    // On POSIX, killProcessTree stops the server with a negative PID, so the shell
+    // and every child it starts must share one process group. Windows uses taskkill /T.
+    detached: process.platform !== 'win32',
   });
 
   serverProc.stdout.on('data', () => {});
