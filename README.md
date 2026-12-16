@@ -4,9 +4,13 @@ A local-first, real-time multiplayer workbench for prompts and LLM answers. Ever
 
 Everything runs on your machine: one Next.js app and one WebSocket server backed by JSON files on disk. The only external service is whichever model provider you bring a key for.
 
+![CoPrompt workspace showing a shared prompt, a streamed reply and a live collaborator cursor](docs/screenshot.png)
+
+**Stack:** Next.js 16 (App Router) · React 19 · TypeScript · Tailwind CSS · TipTap 3 + Yjs · Node.js WebSocket server
+
 ## Requirements
 
-- Node.js 18+ (uses global `fetch`)
+- Node.js 20.9+ (required by Next.js 16)
 - npm
 
 ## Quick start
@@ -80,7 +84,15 @@ Set `COPROMPT_DEMO_STREAM=false` to disable the demo stream and return an error 
 | `npm run clean:all` | Delete every room, artifact and Yjs doc |
 | `npm run recover:yjs` | List `data/ydocs`, preview one document, or restore a legacy document to a room (`--room <id> --doc <file>`; `--replace` keeps the current one as a backup) |
 
-`npm test` starts its own server on a random port with the provider keys blanked, so every prompt in the suite takes the local demo stream and no test can spend credits. It runs 21 sections (multiplayer/Yjs, whisper isolation, margin threads, branching/compare, demo streaming and pricing, Yjs persistence with collision-free room IDs, corrupt-doc preservation and save-failure reporting, interrupted-stream recovery with atomic room/Yjs saves, corrupt-file preservation and in-room recovery notices, model selectors and clear-during-generation, prompt seeding and export, turn deletion with stale-chip/view-repair rules, fork branch creation plus branch deletion and same-model compare demotion over the socket, a two-client branch-delete refusal that names the viewer, the refusal notice's replacement, auto-dismiss and banner rendering, a real two-client refusal, the Workspace branch-delete control, banner, Dismiss and timeout flowing through the mounted room hook and Workspace, the socket test client rejecting partial-then-error replies, a reloaded client whose replacement socket ignores the superseded connection and survives its close, a socket that leaves no ghost participant behind when it joins a new room, a reconnecting viewer whose branch protection survives both the replacement join and the new socket, and the cleanup script removing hashed test rooms while keeping real rooms and refusing an unforced `clean:all`, plus the Yjs recovery tool listing, inspecting, refusing a protected target and restoring a legacy document with a backup, plus saved-room discovery and safe deletion over HTTP: preview/count/time including a reply-only preview, refusal for a live room, removal of the JSON and shared prompt, a 404 on a repeat delete, a legacy-named room listed and deleted by its stored id, unreadable files skipped and never deleted unverified, a traversal-shaped id leaving files outside `data/` alone, cross-host list/delete/shutdown refusal with same-host other-port access, a canonical room's `.tmp` surviving an unsafe-id delete, a preserved backup kept and reported, and a long hashed id deleted), and deletes the room files it created.
+`npm test` starts its own server on a random port with the provider keys blanked, so every prompt uses the local demo stream and no test can spend credits. It runs 21 sections and removes the files it creates:
+
+- **Multiplayer and Yjs** — presence, collaborative editing, persistence, room-id naming and legacy-document handling
+- **Human-only threads** — whisper isolation from model context and margin comment threads
+- **Conversation tree** — branching, compare mode, turn and branch deletion, and refusals for head, stale and viewed branches
+- **Streaming and models** — demo stream, pricing, interrupted-stream retry, provider/model gating and clear during generation
+- **Rooms and UI** — prompt seeding, Markdown export, the refusal notice banner, reload and reconnect identity rules
+- **Storage safety** — corrupt files, atomic saves, save-failure reporting, the cleanup script and the Yjs recovery tool
+- **Saved rooms API** — previews, live-room delete refusal, backup preservation, traversal and cross-origin refusal, long ids and URL round-trips
 
 ## Data layout
 
@@ -125,3 +137,7 @@ Rooms are created on first join; there is no database. Room JSON and Yjs documen
 - In-memory room state plus one process — no horizontal scaling, and no multi-node sync.
 - One generation lock per room; the lock is cleared when the stream ends, fails, or is aborted.
 - Google's flash models occasionally return `503 high demand`; the streamer retries once automatically, and the Retry button is there if it fails twice.
+
+## License
+
+MIT — see [LICENSE](LICENSE).

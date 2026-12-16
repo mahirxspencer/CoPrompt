@@ -4,7 +4,7 @@ import React, { forwardRef, useEffect, useImperativeHandle } from 'react';
 import { useEditor, EditorContent } from '@tiptap/react';
 import StarterKit from '@tiptap/starter-kit';
 import Collaboration from '@tiptap/extension-collaboration';
-import CollaborationCursor from '@tiptap/extension-collaboration-cursor';
+import CollaborationCaret from '@tiptap/extension-collaboration-caret';
 import Placeholder from '@tiptap/extension-placeholder';
 import * as Y from 'yjs';
 import { WebsocketProvider } from 'y-websocket';
@@ -53,7 +53,7 @@ export const TipTapEditor = forwardRef<TipTapEditorHandle, TipTapEditorProps>(
         },
         extensions: [
           StarterKit.configure({
-            history: false, // History must be disabled when using Yjs Collaboration
+            undoRedo: false, // Undo history must be disabled when using Yjs Collaboration
           }),
           Placeholder.configure({
             placeholder,
@@ -68,7 +68,7 @@ export const TipTapEditor = forwardRef<TipTapEditorHandle, TipTapEditorProps>(
             : []),
           ...(provider && participant
             ? [
-                CollaborationCursor.configure({
+                CollaborationCaret.configure({
                   provider,
                   user: {
                     name: participant.name,
